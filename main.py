@@ -58,7 +58,9 @@ ACCEPT_COOLDOWN = 300
 PLUGIN_NAME = "astrbot_plugin_nomi_music"
 
 # 构建标记：写进启动日志和点歌回复，用来确认"重载后到底跑的是哪份代码"
-BUILD = "b-23:58-refactor"
+BUILD = "b-00:05-raw"
+
+TAG = "[nomi_music]"
 
 
 @register(
@@ -683,8 +685,15 @@ class NomiMusic(Star):
             return "这条一起听邀请已经失效了，让对方重新邀请一次吧。"
 
         self.room_id = rid
-        r = await self._post("listentogether/accept", roomId=rid, inviterId=iid)
+        # 用原始协议接受邀请；失败再退回 api-enhanced 封装
+        r = await self.room_ops.accept(rid, iid)
         code = (r or {}).get("code")
+        if code != 200:
+            r2 = await self._post("listentogether/accept", roomId=rid, inviterId=iid)
+            if (r2 or {}).get("code") == 200:
+                r, code = r2, 200
+            else:
+                logger.info(f"{TAG} 原始协议 accept 失败，回退封装也失败：{self._err(r2)}")
         if code == 200:
             self.in_room = True
             self._notified_song = None

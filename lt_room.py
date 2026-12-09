@@ -1,15 +1,15 @@
-"""一起听的**写操作**（点歌/切歌）单独成一层。
+"""一起听房间的写操作（点歌/切歌）—— 按 MCP 的原始 HTTP 协议实现。
 
-为什么单独拆出来：
-    这部分是"跟服务端博弈"的逻辑（列表必须真变、版本要带全、GOTO 会被丢弃、
-    生效是异步的），历史上改一轮错一轮，混在 main.py 里很难看清边界。
-    这里把「读状态 → 推列表（带重试）→ GOTO（带重试）→ 回读校验」固定成四步，
-    每一步都往 AstrBot 日志里打一行，出问题直接看日志就能定位。
+四步固定流程（每一步都打 AstrBot 日志）：
+    1. 读房间状态（原始协议 /sync/playlist/get）
+    2. 目标不在歌单 → 追加（列表内容真变，手机端才会重新同步）
+    3. 上报 GOTO（/play/command/report，commandInfo）
+    4. 回读校验：目标歌出现在 playCommand 里就算成功（异步，最多等 20 秒）
 
-约定：
-    - 只依赖插件实例提供的 _api / _post / _playlist_ids / _song_label / _get_my_uid
-      以及房间状态字段，不直接碰网络会话。
-    - 日志统一带 [nomi_music] 前缀，走 astrbot.api.logger，和 AstrBot 全局日志同步。
+接口字段严格按 zbqbbm/netease-listen-together-mcp 的 VPS-HTTP 文档：
+    commandInfo = {commandType, version:[{userId,version}...], anchorSongId,
+                   anchorPosition, randomList, displayList}
+    playCommand = {commandType, progress, playStatus, formerSongId, targetSongId, clientSeq}
 """
 
 from __future__ import annotations
@@ -19,6 +19,11 @@ import json
 import time
 
 from astrbot.api import logger
+
+try:  # AstrBot 里按包加载
+    from .lt_proto import RawTogether
+except ImportError:  # 单独自测
+    from lt_proto import RawTogether
 
 TAG = "[nomi_music]"
 
@@ -31,20 +36,19 @@ GOTO_TRIES = 2
 
 
 class RoomOps:
-    """一起听房间的写操作。"""
+    """一起听房间的写操作（原始协议）。"""
 
     def __init__(self, plugin):
         self.p = plugin
 
     # ------------------------------------------------------------------
-    # 读
-    # ------------------------------------------------------------------
+    def _raw(self) -> RawTogether:
+        return RawTogether(self.p.session, self.p.api_base, self.p._cookie())
+
     async def read_state(self) -> dict:
         """读一次房间当前播放记录。"""
-        d = await self.p._api(
-            "listentogether/sync/playlist/get", roomId=self.p.room_id
-        )
-        cmd = ((d or {}).get("data") or {}).get("playCommand") or {}
+        data = await self._raw().playlist(self.p.room_id)
+        cmd = data.get("playCommand") or {}
         return {
             "sid": str(cmd.get("targetSongId") or ""),
             "progress": int(cmd.get("progress") or 0),
@@ -54,81 +58,80 @@ class RoomOps:
 
     async def _playlist(self) -> tuple:
         """返回 (歌曲 ID 列表, playlist 原始对象)。"""
-        d = await self.p._api(
-            "listentogether/sync/playlist/get", roomId=self.p.room_id
-        )
-        data = (d or {}).get("data") or {}
+        data = await self._raw().playlist(self.p.room_id)
         return self.p._playlist_ids(data), (data.get("playlist") or {})
 
-    async def phone_is_playing(self) -> bool:
-        """房间那台手机是不是真的在播（仅用于日志/文案，不作为闸门）。"""
-        first = await self.read_state()
-        await asyncio.sleep(1.5)
-        second = await self.read_state()
-        if second["sid"] != first["sid"]:
-            return True
-        if second["progress"] > first["progress"]:
-            return True
-        return str(second.get("status") or "").upper() == "PLAY" and second["progress"] > 0
+    async def accept(self, room_id: str, inviter_id: str) -> dict:
+        """接受邀请（原始协议）。"""
+        r = await self._raw().accept(room_id, inviter_id)
+        logger.info(f"{TAG} 原始协议 accept：code={r.get('code')} msg={r.get('message')}")
+        return r
 
     # ------------------------------------------------------------------
-    # 写：列表
-    # ------------------------------------------------------------------
-    async def push_list(self, ids: list) -> dict:
-        """整份列表推上去，带**完整版本数组**（自己那条 +1，别人照抄）。
+    async def add_song(self, sid: str, state: dict, playlist: dict) -> dict:
+        """按 MCP 文档的 ADD 语义：一条命令只加目标歌，锚在当前歌之后。
 
-        只带自己一条时，服务端会把另一端当「版本缺失」，手机端判定列表作废、
-        不采信，之后的 GOTO 一律不执行 —— 这是本地 api-enhanced 打 versionJson 补丁的原因。
+        文档里的字段是 commandInfo={commandType, version, playMode,
+        anchorSongId, anchorPosition, randomList, displayList}，
+        其中 randomList/displayList 只放**目标歌**，不是整份列表。
         """
         my_uid = await self.p._get_my_uid()
-        _, playlist = await self._playlist()
-        if not playlist:
-            return {}
+        disp = self.p._playlist_ids({"playlist": playlist})
+        cur = state.get("sid") or ""
+        try:
+            idx = disp.index(cur)
+        except ValueError:
+            idx = 0
 
         vers = playlist.get("version") or []
         if isinstance(vers, dict):
             vers = [vers]
         full = []
         for v in vers:
-            uid = str(v.get("userId") or "")
+            raw_uid = str(v.get("userId") or "")
+            try:
+                uid = int(raw_uid)
+            except (TypeError, ValueError):
+                uid = raw_uid
             try:
                 ver = int(v.get("version") or 0)
             except (TypeError, ValueError):
                 ver = 0
-            full.append({"userId": uid, "version": ver + 1 if uid == str(my_uid) else ver})
+            full.append(
+                {"userId": uid, "version": ver + 1 if str(raw_uid) == str(my_uid) else ver}
+            )
         if not any(str(x["userId"]) == str(my_uid) for x in full):
-            full.append({"userId": str(my_uid), "version": 1})
+            try:
+                full.append({"userId": int(my_uid), "version": 1})
+            except (TypeError, ValueError):
+                full.append({"userId": my_uid, "version": 1})
 
-        joined = ",".join(str(i) for i in ids)
+        command = {
+            "commandType": "ADD",
+            "version": full,
+            "playMode": playlist.get("playMode") or "ORDER_LOOP",
+            "anchorSongId": cur,
+            "anchorPosition": idx,
+            "randomList": [str(sid)],
+            "displayList": [str(sid)],
+        }
         logger.info(
-            f"{TAG} 推送列表：{len(ids)} 首，version={json.dumps(full, ensure_ascii=False)}"
+            f"{TAG} ADD：目标={sid} 锚点={cur}@{idx} version={json.dumps(full, ensure_ascii=False)}"
         )
-        return await self.p._post(
-            "listentogether/sync/list/command",
-            roomId=self.p.room_id,
-            commandType="ADD",
-            versionJson=json.dumps(full, ensure_ascii=False),
-            randomList=joined,
-            displayList=joined,
-        )
+        return await self._raw().list_command(self.p.room_id, command)
 
     async def ensure_in_list(self, sid: str, ids: list) -> bool:
-        """确保目标歌在列表里；不在就追加（带重试 + 回读确认）。"""
+        """确保目标歌在列表里；不在就 ADD（带重试 + 回读确认）。"""
         if sid in ids:
             logger.info(f"{TAG} 目标已在歌单（{len(ids)} 首），不动列表")
             return True
 
+        state = await self.read_state()
+        _, playlist = await self._playlist()
         for attempt in range(1, LIST_TRIES + 1):
-            push_ids = (ids if attempt == 1 else ids + [sid]) + [sid]
-            r = await self.push_list(push_ids)
+            r = await self.add_song(sid, state, playlist)
             code = (r or {}).get("code")
-            result = ((r or {}).get("data") or {}).get("result")
-            logger.info(
-                f"{TAG} 加歌第 {attempt}/{LIST_TRIES} 次：code={code} result={result}"
-            )
-            if code != 200:
-                logger.warning(f"{TAG} 加歌接口失败：{self.p._err(r)}")
-                return False
+            logger.info(f"{TAG} 加歌第 {attempt}/{LIST_TRIES} 次：code={code}")
 
             deadline = time.time() + LIST_WAIT
             after = []
@@ -143,8 +146,6 @@ class RoomOps:
             )
         return False
 
-    # ------------------------------------------------------------------
-    # 写：播放命令
     # ------------------------------------------------------------------
     async def wait_for_song(self, sid: str, seconds: float = 20.0) -> dict:
         """轮询到目标歌出现在播放记录里，或超时。"""
@@ -161,29 +162,27 @@ class RoomOps:
         return {**last, "moved": False}
 
     async def goto(self, sid: str) -> dict:
-        """发 GOTO（带重试），返回最后一次读取到的状态。"""
+        """上报 GOTO（带重试），返回最后一次读取到的状态。"""
         state = await self.read_state()
-        former = state["sid"]
-        seq = state["seq"]
+        former, seq = state["sid"], state["seq"]
         for attempt in range(1, GOTO_TRIES + 1):
-            r = await self.p._post(
-                "listentogether/play/command",
-                roomId=self.p.room_id,
-                commandType="GOTO",
-                progress=0,
-                playStatus="PLAY",
-                formerSongId=former,
-                targetSongId=sid,
-                clientSeq=seq + 1,
-            )
+            command = {
+                "commandType": "GOTO",
+                "progress": 0,
+                "playStatus": "PLAY",
+                "formerSongId": former,
+                "targetSongId": str(sid),
+                "clientSeq": seq + 1,
+            }
+            r = await self._raw().play_command(self.p.room_id, command)
             code = (r or {}).get("code")
             logger.info(
-                f"{TAG} GOTO 第 {attempt}/{GOTO_TRIES} 次：former={former} "
-                f"seq={seq + 1} → code={code} result={((r or {}).get('data') or {}).get('result')}"
+                f"{TAG} GOTO 第 {attempt}/{GOTO_TRIES} 次：former={former} seq={seq + 1} "
+                f"→ code={code} result={((r or {}).get('data') or {}).get('result')}"
             )
             if code != 200:
-                return {"sid": former, "seq": seq, "progress": 0, "moved": False, "error": self.p._err(r)}
-
+                return {"sid": former, "seq": seq, "progress": 0, "moved": False,
+                        "error": f"code={code}"}
             state = await self.wait_for_song(sid, seconds=12.0 if attempt == 1 else 20.0)
             logger.info(
                 f"{TAG} GOTO 校验：当前={state['sid']} seq={state['seq']} "
@@ -195,8 +194,6 @@ class RoomOps:
             former, seq = fresh["sid"], fresh["seq"]
         return state
 
-    # ------------------------------------------------------------------
-    # 对外：点歌
     # ------------------------------------------------------------------
     async def play_song(self, sid: str) -> str:
         """把歌加进歌单并切过去，返回给用户看的一句话。"""
@@ -222,8 +219,8 @@ class RoomOps:
 
         if not await self.ensure_in_list(sid, ids):
             return (
-                f"《{label}》加不进一起听歌单：网易云回了成功但列表没变，重试 {LIST_TRIES} 次都不行。"
-                "这是房间状态被改乱了（短时间反复点歌/改列表），退出一起听重进一次就好。"
+                f"《{label}》加不进一起听歌单：服务端回了成功但列表没变，重试 {LIST_TRIES} 次都不行。"
+                "退出一起听重进一次再试。"
             )
 
         result = await self.goto(sid)
