@@ -154,8 +154,9 @@
   var currentKey = "";
   var renewLeft = 1;   // 过期自动换码的次数
 
-  // AstrBot 把 bridge 脚本插在 </body> 前面，也就是本段脚本之后；
-  // 所以这里必须等一下，不能一上来就判「不在插件页里」。
+  // AstrBot 是在文档末尾（body 结束标签之前）插 bridge 的，也就是插在本段脚本后面。
+  // 注意：本文件任何地方都不要出现 body 结束标签的字面文本，否则 AstrBot 会认错位置，
+  // 把 bridge 塞进脚本中间、提前截断脚本。所以这里必须等它出现，不能同步判断。
   function waitBridge(timeoutMs) {
     return new Promise(function (resolve) {
       var started = Date.now();
