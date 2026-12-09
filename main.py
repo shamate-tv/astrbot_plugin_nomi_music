@@ -773,12 +773,12 @@ class NomiMusic(Star):
         now_sid = state.get("sid") or ""
         if now_sid and now_sid != sid:
             return (
-                f"切歌命令发出去了，但手机端没执行（房间还停在《{self._song_label(now_sid)}》）。"
-                "确认一下网易云 App 在前台、没暂停；还不行就在手机上退出一起听房间重新邀请。"
+                f"切歌命令服务端收下了，但手机端没执行（房间还停在《{self._song_label(now_sid)}》）。"
+                "实测这多半是房间两端不同步：手机上退出一起听、重新邀请一次再试。"
             )
         return (
             f"房间记录已经是《{self._song_label(sid)}》，但进度一直不动 —— "
-            "手机端没真正开始播（可能暂停了，或这首歌要会员）。"
+            "手机端没真正开始播（房间同步看起来是断的，退出重进一起听再试）。"
         )
 
     async def _wait_until(self, sid: str, seconds: float = 6.0) -> dict:

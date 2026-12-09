@@ -179,6 +179,10 @@ data/plugin_data/astrbot_plugin_nomi_music/cookie.txt
   [`netease-listen-together-mcp`](https://github.com/zbqbbm/netease-listen-together-mcp) 的
   VPS-HTTP 方案实现的，**尚未在有真实邀请的房间内完整验证**；如果切歌后对方客户端列表没刷新，
   退出房间重新加入即可恢复。
+- **点歌 / 切歌是实验性功能**。实测（2026-12-09）：服务端会接受 `ADD`/`GOTO` 并更新记录，但
+  **手机端不一定会执行**——尤其两端列表 `version` 不同步、或房间没有任何客户端在报播放进度时
+  （`progress` 恒为 0），命令会被"假接受"。插件发完命令会回读校验，失败会如实告诉你，
+  不会假装成功。要恢复，在手机上退出「一起听」重新邀请一次。
 - 一起听的列表同步靠「每个用户持一个版本号」，插件会把自己那条 `version` 加一再发 ADD，
   这是最容易踩坑的地方，改动相关代码时请保留这段逻辑。
 - 非官方接口存在风控风险，`poll_interval` 不建议低于 10 秒。
