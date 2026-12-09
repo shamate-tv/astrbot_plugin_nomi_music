@@ -1,22 +1,30 @@
 # 更新日志
 
-## 2.0.0-alpha - 2026-12-09（重写，内测未发布）
+## 2.0.0 - 2026-12-10（重写）
 
-**写路径按 [netease-listen-together-mcp](https://github.com/zbqbbm/netease-listen-together-mcp) 的原始协议重写**，不再受 api-enhanced 封装字段限制：
+**点歌/切歌的写路径重写**：参照 [netease-listen-together-mcp](https://github.com/zbqbbm/netease-listen-together-mcp) 的接口语义，并把「与网易云博弈」的逻辑从 `main.py` 拆成独立一层。
 
 ### 变更
 
-- 新增 `lt_proto.py`：一起听原始协议客户端。接口需 eapi 加密，裸表单会被拒，所以经本地 api-enhanced 的 `/lt/raw` 白名单转发路由发送。
-- 新增 `lt_room.py`：写操作独立成 `RoomOps`（读状态 → ADD → GOTO → 回读校验），每步都写 AstrBot 日志。
-- ADD 改用文档语义：`commandInfo` + 完整 `version` 数组（`userId` 为数字）+ `playMode`/锚点 + `randomList` 只放目标歌。
-- 接受邀请也走原始协议，失败回退到 api-enhanced 封装。
-- `main.py` 的 `_play_song` 只剩委托，写逻辑不再和轮询/命令混在一起。
-- 加入 `BUILD` 构建标记（启动日志 + 失败回复），用于确认重载是否真的加载了新代码。
+- 新增 `lt_room.py`：写操作独立成 `RoomOps`（读状态 → 加歌 → GOTO → 回读校验），每一步都写 AstrBot 日志。
+- 列表命令改用 `playlistParam` 语义并传**完整版本数组**（`versionJson`：别人照抄、自己 +1）；只带自己一条时手机端会把列表判废。
+- 加歌确认窗口放宽：实测 ADD 生效有**几十秒到一分多钟**的延迟，确认不到也会照发 GOTO，以最终是否切过去为准。
+- GOTO 回读校验：只要目标歌出现在房间记录就算成功；进度是否在走只影响文案。
+- 接受邀请走 api-enhanced 封装（原始协议 accept 会回 200 但不真正进房）。
+- 房间进度长时间停滞时主动去找新邀请（手机脱离房间后不会一直卡在旧房间）。
+- 所有接口非 200 统一记录 `code` / `message`；邀请检查记录 `code` + `status`。
+- 491 默认不退避（新增 `accept_cooldown` 配置，默认 0），回复里给出错误码。
+- 新增 `BUILD` 构建标记（启动日志 + 失败回复），用于确认重载是否加载了新代码。
 
 ### 已知
 
-- 「已在歌单里」的歌，GOTO 不被服务端处理（`clientSeq` 不推进），目前只对不在歌单的歌生效。
-- 歌单疑似有容量上限，到顶后 ADD 会被静默丢弃。
+- 一起听写入是异步生效的：点歌后手机端可能过十几秒到一分多钟才真正切换。
+- 手机端若已脱离房间（进度不再上报），任何切歌命令都不会执行，需要退出重进一起听。
+
+### 内部
+
+- 新增 `lt_proto.py` 与本地 api-enhanced 的 `/lt/raw` 转发路由，用于按原始协议调试与读取。
+- 注意：同一房间用不同 crypto 会返回不同快照（weapi 实时、eapi 可能是滞留数据），调试时以封装接口为准。
 
 ## 1.1.2-alpha - 2026-12-09（内测，未发布）
 

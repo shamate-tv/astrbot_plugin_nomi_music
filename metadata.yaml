@@ -15,7 +15,7 @@ desc: |
 
   ⚠️ 使用前需要自备一个网易云 API 服务（api-enhanced）与一个网易云账号 cookie，
   详见插件仓库的 README。本插件调用的是非官方接口，请务必使用小号。
-version: 2.0.0-alpha # 内测：写路径按 MCP 原始协议重写，正式版号等确认后再改
+version: 2.0.0
 author: shamate-tv
 repo: https://github.com/shamate-tv/astrbot_plugin_nomi_music # 插件仓库地址
 astrbot_version: ">=4.11.0"
