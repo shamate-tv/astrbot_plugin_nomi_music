@@ -53,7 +53,7 @@ ACCEPT_COOLDOWN = 300
 PLUGIN_NAME = "astrbot_plugin_nomi_music"
 
 # 构建标记：写进启动日志和点歌回复，用来确认"重载后到底跑的是哪份代码"
-BUILD = "b-23:29"
+BUILD = "b-23:33"
 
 
 @register(
@@ -750,20 +750,10 @@ class NomiMusic(Star):
                     "通常是要购买/会员或版权限制，换一首试试。"
                 )
         else:
-            # 已在列表：只把它挪到末尾（一次推送），尽量少扰动房间。
-            # 以前是「先摘掉再放回」，但摘掉那一刻手机端会以为当前歌被删、
-            # 直接跳回列表第一首 —— 用户看到的"切完又跳回第一首"就是这么来的。
-            moved = await self._push_list([i for i in disp if str(i) != sid] + [sid])
-            if (moved or {}).get("code") != 200:
-                return f"调整歌单位置失败：{self._err(moved)}"
-            await asyncio.sleep(2)
-            after = self._playlist_ids((await self._api(
-                "listentogether/sync/playlist/get", roomId=self.room_id
-            ) or {}).get("data") or {})
-            if sid not in after:
-                return (
-                    f"《{self._song_label(sid)}》没能留在一起听歌单里，换一首试试。"
-                )
+            # 已在歌单里：不要再动列表！
+            # 实测只要改了共享列表的顺序，手机端会重排并跳回列表第一首
+            # （用户看到「切成功又跳第一首」）。这里只发 GOTO，失败就如实说。
+            pass
 
         # 列表动过之后重新读一次 seq/当前歌，别用旧值发 GOTO
         now = await self._read_play_state()
@@ -799,9 +789,10 @@ class NomiMusic(Star):
 
         now_sid = state.get("sid") or ""
         if now_sid and now_sid != sid:
+            extra = "这首歌已经在歌单里了，直接在手机上从歌单里选它更快。" if sid in disp else ""
             return (
                 f"切歌命令服务端收下了，但手机端没执行（房间还停在《{self._song_label(now_sid)}》）。"
-                f"最常见的原因是手机端暂停/没真正在放；确认在播还不行，就退出一起听重新邀请。（{BUILD}）"
+                f"{extra}确认手机在播还不行，就退出一起听重新邀请。（{BUILD}）"
             )
         return (
             f"房间记录已经是《{self._song_label(sid)}》，但进度一直不动 —— "
