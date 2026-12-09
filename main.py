@@ -53,7 +53,7 @@ ACCEPT_COOLDOWN = 300
 PLUGIN_NAME = "astrbot_plugin_nomi_music"
 
 # 构建标记：写进启动日志和点歌回复，用来确认"重载后到底跑的是哪份代码"
-BUILD = "b-23:41"
+BUILD = "b-23:42"
 
 
 @register(
@@ -740,10 +740,16 @@ class NomiMusic(Star):
             add = await self._push_list(disp + [sid])
             if (add or {}).get("code") != 200:
                 return f"加歌失败：{self._err(add)}"
-            await asyncio.sleep(2)
-            after = self._playlist_ids((await self._api(
-                "listentogether/sync/playlist/get", roomId=self.room_id
-            ) or {}).get("data") or {})
+            # 列表更新是异步的，只等 2 秒会误判"没加进去"（实测要 5 秒以上才看得到）
+            deadline = time.time() + 8.0
+            after = []
+            while time.time() < deadline:
+                await asyncio.sleep(1.5)
+                after = self._playlist_ids((await self._api(
+                    "listentogether/sync/playlist/get", roomId=self.room_id
+                ) or {}).get("data") or {})
+                if sid in after:
+                    break
             if sid not in after:
                 return (
                     f"《{self._song_label(sid)}》这次没能进一起听歌单：网易云回了成功，但列表没变。"
