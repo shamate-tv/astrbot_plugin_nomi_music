@@ -58,7 +58,7 @@ ACCEPT_COOLDOWN_DEFAULT = 0
 PLUGIN_NAME = "astrbot_plugin_nomi_music"
 
 # 构建标记：写进启动日志和点歌回复，用来确认"重载后到底跑的是哪份代码"
-BUILD = "b-00:16-ok"
+BUILD = "b-00:19-late"
 
 TAG = "[nomi_music]"
 

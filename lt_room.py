@@ -264,11 +264,11 @@ class RoomOps:
                 "请退出一起听、重新邀请一次，我进房后再点。"
             )
 
-        if not await self.ensure_in_list(sid, ids):
-            return (
-                f"《{label}》加不进一起听歌单：服务端回了成功但列表没变，重试 {LIST_TRIES} 次都不行。"
-                "退出一起听重进一次再试。"
-            )
+        # 加歌确认不了也照发 GOTO：ADD 的生效延迟实测能到一分多钟，
+        # 光等列表变化会误报失败（歌其实已经进去了）。以最终切没切为准。
+        confirmed = await self.ensure_in_list(sid, ids)
+        if not confirmed:
+            logger.warning(f"{TAG} 列表里还看不到目标，仍尝试发 GOTO（ADD 可能延迟生效）")
 
         result = await self.goto(sid)
         if result.get("error"):
