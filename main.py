@@ -53,7 +53,7 @@ PLUGIN_NAME = "astrbot_plugin_nomi_music"
     "astrbot_plugin_nomi_music",
     "shamate-tv",
     "诺米一起听",
-    "1.1.2",
+    "1.1.1",
     "https://github.com/shamate-tv/astrbot_plugin_nomi_music",
 )
 class NomiMusic(Star):
@@ -941,13 +941,17 @@ class NomiMusic(Star):
         self.last_umo = event.unified_msg_origin
         yield event.plain_result(await self._health_text())
 
-    @filter.command("点歌")
+    @filter.command("一起听点歌")
     async def cmd_request_song(self, event: AstrMessageEvent):
-        """在房间里点一首歌：/点歌 歌名"""
+        """在房间里点一首歌：/一起听点歌 歌名
+
+        命令名带「一起听」前缀，是因为唱歌插件已经占了 /点歌，
+        AstrBot 里同名命令只会有一个生效。
+        """
         self.last_umo = event.unified_msg_origin
-        kw = self._arg(event, "点歌")
+        kw = self._arg(event, "一起听点歌")
         if not kw:
-            yield event.plain_result("用法：/点歌 歌名")
+            yield event.plain_result("用法：/一起听点歌 歌名")
             return
         sid, label = await self._search_one(kw)
         if not sid:
