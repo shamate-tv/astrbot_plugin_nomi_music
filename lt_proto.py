@@ -62,7 +62,11 @@ class RawTogether:
 
     # ------------------------------------------------------------------
     async def accept(self, room_id: str, inviter_id: str) -> dict:
-        return await self.call(ACCEPT, {"roomId": str(room_id), "inviterId": str(inviter_id)})
+        # refer 必带：缺了它服务端会回 200 但不会真的把账号放进房间
+        return await self.call(
+            ACCEPT,
+            {"refer": "inbox_invite", "roomId": str(room_id), "inviterId": str(inviter_id)},
+        )
 
     async def playlist(self, room_id: str) -> dict:
         d = await self.call(PLAYLIST, {"roomId": str(room_id)})

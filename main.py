@@ -705,15 +705,15 @@ class NomiMusic(Star):
             return "这条一起听邀请已经失效了，让对方重新邀请一次吧。"
 
         self.room_id = rid
-        # 用原始协议接受邀请；失败再退回 api-enhanced 封装
-        r = await self.room_ops.accept(rid, iid)
+        # accept 用 api-enhanced 封装（实测它能真正进房；原始协议的 accept 会回 200 但不进房间）
+        r = await self._post("listentogether/accept", roomId=rid, inviterId=iid)
         code = (r or {}).get("code")
         if code != 200:
-            r2 = await self._post("listentogether/accept", roomId=rid, inviterId=iid)
+            r2 = await self.room_ops.accept(rid, iid)
             if (r2 or {}).get("code") == 200:
                 r, code = r2, 200
             else:
-                logger.info(f"{TAG} 原始协议 accept 失败，回退封装也失败：{self._err(r2)}")
+                logger.info(f"{TAG} 封装 accept 失败，原始协议也失败：{self._err(r2)}")
         if code == 200:
             self.in_room = True
             self._notified_song = None
