@@ -721,14 +721,6 @@ class NomiMusic(Star):
         if not data:
             return f"读不到房间歌单，操作取消（{self._err(st)}）。"
 
-        # 手机端暂停/休眠时，切歌命令会被服务端"假接受"（回 200 但不执行）。
-        # 先确认它真的在播，否则直接告诉用户去按播放，别浪费一次写入。
-        if not await self._phone_is_playing():
-            return (
-                "手机端现在是暂停/没在播（进度不走），这种状态下切歌命令会被网易云吞掉。"
-                "先在手机上让它继续播，再点一次。"
-            )
-
         cmd = data.get("playCommand") or {}
         former = str(cmd.get("targetSongId") or "")
         seq = int(cmd.get("clientSeq") or 0)
@@ -739,15 +731,21 @@ class NomiMusic(Star):
             return f"现在就在放《{self._song_label(sid)}》，不用切。"
 
         # 关键：只有「列表内容真的变了」时，手机端才会重新同步并要求切歌。
-        # - 目标不在列表：直接追加（这一路实测 100% 成功）
-        # - 目标已在列表：先摘掉、再加回来（两次真实变化；只换顺序无效）
+        # 但服务端对加不进去的歌（需购买/版权限制）也会回 200 + result:true，
+        # 版本号却不动 —— 所以必须回读确认这首歌真的进了列表。
         if sid not in disp:
             add = await self._push_list(disp + [sid])
-            if (add or {}).get("code") != 200 or not (
-                (add.get("data") or {}).get("result")
-            ):
+            if (add or {}).get("code") != 200:
                 return f"加歌失败：{self._err(add)}"
             await asyncio.sleep(2)
+            after = self._playlist_ids((await self._api(
+                "listentogether/sync/playlist/get", roomId=self.room_id
+            ) or {}).get("data") or {})
+            if sid not in after:
+                return (
+                    f"《{self._song_label(sid)}》加不进一起听歌单（网易云回了成功但列表没变），"
+                    "通常是要购买/会员或版权限制，换一首试试。"
+                )
         else:
             rest = [i for i in disp if str(i) != sid]
             first = await self._push_list(rest)
