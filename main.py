@@ -83,6 +83,7 @@ class NomiMusic(Star):
         self._task = None  # 后台轮询任务
         self._cookie_cache = ("", 0.0)
         self._my_uid = ""  # 自身账号 ID，用于过滤发给自己的私信
+        self._nickname = ""  # 自身账号昵称（查到就缓存，给工具返回用）
         self._uid_at = 0.0
 
         self.in_room = False  # 是否已在房间里
@@ -249,10 +250,13 @@ class NomiMusic(Star):
             logger.warning("[nomi_music] 没有可用的网易云 cookie，跳过账号查询")
             return ""
         d = await self._api("user/account")
-        uid = str(((d or {}).get("account") or {}).get("id") or "")
+        acct = (d or {}).get("account") or {}
+        prof = (d or {}).get("profile") or {}
+        uid = str(acct.get("id") or "")
         if uid:
             self._my_uid = uid
             self._uid_at = time.time()
+            self._nickname = prof.get("nickname") or self._nickname
         return uid
 
     def _eff_progress_ms(self) -> int:
@@ -738,13 +742,32 @@ class NomiMusic(Star):
     # ------------------------------------------------------------------
     # 提供给大模型的工具
     # ------------------------------------------------------------------
+    async def _account_hint(self) -> str:
+        """给工具返回用的一行登录态。
+
+        模型很容易把「没进房间」说成「没登录」，所以这里把两者分开写清楚。
+        """
+        if "MUSIC_U=" not in self._cookie():
+            return "网易云账号：❌ 没有 cookie，需要先扫码登录"
+        uid = await self._get_my_uid()
+        if not uid:
+            return "网易云账号：❌ cookie 可能已失效（接口没返回账号）"
+        name = f"（{self._nickname}）" if self._nickname else ""
+        return f"网易云账号：✅ 已登录{name}，uid {uid}"
+
     @filter.llm_tool("music_now")
     async def music_now(self, event: AstrMessageEvent):
         """查询对方此刻在网易云「一起听」房间里听的是哪首歌、放到第几秒、当前唱到哪一句歌词。
-        当对方提到正在听歌、问你在听什么、想让你聊聊这首歌，或你想关心一下他听什么时，调用这个工具。"""
+        当对方提到正在听歌、问你在听什么、想让你聊聊这首歌，或你想关心一下他听什么时，调用这个工具。
+        返回值会区分「账号登录状态」和「房间连接状态」：没进房间不代表没登录。"""
         self.last_umo = event.unified_msg_origin
         if not self.in_room:
-            return "对方现在没有在和你一起听歌（一起听房间未连接）。"
+            acc = await self._account_hint()
+            return (
+                f"{acc}\n"
+                "一起听房间：未连接（只是没进房间，不代表账号没登录）。\n"
+                "想一起听的话，让对方在网易云 App 里邀请我一次。"
+            )
         if not self.song:
             return "已连上一起听房间，但还没读到正在播放的歌曲。"
         s = self.song
@@ -768,7 +791,7 @@ class NomiMusic(Star):
         """查看一起听房间的整体情况：房间成员、歌单有多少首、接下来几首是什么。"""
         self.last_umo = event.unified_msg_origin
         if not self.in_room:
-            return "当前不在任何一起听房间。"
+            return "当前不在任何一起听房间（未连接不代表账号没登录；要看登录态用 /音乐状态）。"
 
         nxt = []
         pos = 0
@@ -996,6 +1019,7 @@ class NomiMusic(Star):
             if acct.get("id"):
                 out["nickname"] = prof.get("nickname") or "?"
                 out["uid"] = str(acct.get("id"))
+                self._nickname = out["nickname"]
             else:
                 out["account_error"] = self._account_error(d)
         return {"status": "ok", "data": out}
@@ -1099,6 +1123,7 @@ class NomiMusic(Star):
         logger.info(
             f"[nomi_music] 扫码登录成功：{prof.get('nickname')}（uid {acct.get('id')}）"
         )
+        self._nickname = prof.get("nickname") or self._nickname
         return {
             "ok": True,
             "nickname": prof.get("nickname") or "?",
