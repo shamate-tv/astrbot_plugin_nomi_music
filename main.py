@@ -53,7 +53,7 @@ ACCEPT_COOLDOWN = 300
 PLUGIN_NAME = "astrbot_plugin_nomi_music"
 
 # 构建标记：写进启动日志和点歌回复，用来确认"重载后到底跑的是哪份代码"
-BUILD = "b-23:42"
+BUILD = "b-23:46"
 
 
 @register(
@@ -737,24 +737,28 @@ class NomiMusic(Star):
         # 但服务端对加不进去的歌（需购买/版权限制）也会回 200 + result:true，
         # 版本号却不动 —— 所以必须回读确认这首歌真的进了列表。
         if sid not in disp:
-            add = await self._push_list(disp + [sid])
-            if (add or {}).get("code") != 200:
-                return f"加歌失败：{self._err(add)}"
-            # 列表更新是异步的，只等 2 秒会误判"没加进去"（实测要 5 秒以上才看得到）
-            deadline = time.time() + 8.0
-            after = []
-            while time.time() < deadline:
-                await asyncio.sleep(1.5)
-                after = self._playlist_ids((await self._api(
-                    "listentogether/sync/playlist/get", roomId=self.room_id
-                ) or {}).get("data") or {})
-                if sid in after:
+            # 列表推送不稳（同一个房间改太多次后，服务端会静默丢弃），重试几次
+            pushed = False
+            for attempt in range(3):
+                add = await self._push_list((disp if attempt == 0 else (disp + [sid])) + [])
+                if (add or {}).get("code") != 200:
+                    return f"加歌失败：{self._err(add)}"
+                deadline = time.time() + 8.0
+                after = []
+                while time.time() < deadline:
+                    await asyncio.sleep(1.5)
+                    after = self._playlist_ids((await self._api(
+                        "listentogether/sync/playlist/get", roomId=self.room_id
+                    ) or {}).get("data") or {})
+                    if sid in after:
+                        pushed = True
+                        break
+                if pushed:
                     break
-            if sid not in after:
+            if not pushed:
                 return (
-                    f"《{self._song_label(sid)}》这次没能进一起听歌单：网易云回了成功，但列表没变。"
-                    "常见原因是这个房间已经被改太多次列表（短时间频繁点歌），"
-                    "或者这首歌要购买/会员。退出一起听重进一次通常就好了。"
+                    f"《{self._song_label(sid)}》加不进一起听歌单：网易云回了成功但列表没变，重试 3 次都不行。"
+                    "这是房间状态被改乱了（短时间反复点歌/改列表），退出一起听重进一次就好。"
                 )
         else:
             # 已在歌单里：不要再动列表！
@@ -767,22 +771,27 @@ class NomiMusic(Star):
         former = now.get("sid") or former
         seq = int(now.get("seq") or seq)
 
-        r = await self._post(
-            "listentogether/play/command",
-            roomId=self.room_id,
-            commandType="GOTO",
-            progress=0,
-            playStatus="PLAY",
-            formerSongId=former,
-            targetSongId=sid,
-            clientSeq=seq + 1,
-        )
-        if (r or {}).get("code") != 200:
-            return f"切歌失败：{self._err(r)}"
-
-        # 命令发了 ≠ 歌切了：一起听的切歌要靠房间里"真在播"的那个客户端执行。
-        # 实测：手机端有时要过好几秒才跟上，所以这里轮询最多 6 秒，别刚发完就下结论。
-        state = await self._wait_until(sid, seconds=20.0)
+        # GOTO 也可能被静默丢弃，发两次（第二次用最新的 seq）
+        state = {}
+        for attempt in range(2):
+            r = await self._post(
+                "listentogether/play/command",
+                roomId=self.room_id,
+                commandType="GOTO",
+                progress=0,
+                playStatus="PLAY",
+                formerSongId=former,
+                targetSongId=sid,
+                clientSeq=seq + 1 + attempt,
+            )
+            if (r or {}).get("code") != 200:
+                return f"切歌失败：{self._err(r)}"
+            state = await self._wait_until(sid, seconds=12.0 if attempt == 0 else 20.0)
+            if state.get("sid") == sid:
+                break
+            fresh = await self._read_play_state()
+            former = fresh.get("sid") or former
+            seq = int(fresh.get("seq") or seq)
         if state.get("sid") == sid:
             # 目标歌已经在房间记录里 = 切成功了。进度是否在走只影响文案，不影响结论。
             await self._ensure_names([sid])
