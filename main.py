@@ -39,9 +39,8 @@ LRC_RE = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\](.*)")
 # 邀请私信里 nativeUrl 中出现该关键字即认为是一起听邀请
 INVITE_KEYWORD = "listenTogether"
 
-# 同一条邀请最多尝试接受几次、多久内不再重复处理（秒）
+# 同一条邀请最多尝试接受几次（失败即判定失效，等新邀请再来）
 INVITE_MAX_TRIES = 2
-INVITE_TTL = 600
 # 两次拉私信的最小间隔（秒），避免 10 秒一刷触发风控
 INVITE_POLL_GAP = 20
 
@@ -535,9 +534,13 @@ class NomiMusic(Star):
         return None
 
     def _invite_allowed(self, key: str) -> bool:
-        """同一条邀请限流：过期/失败的邀请不要每轮都重试。"""
+        """同一条邀请限流：试够次数就判定失效，等新邀请（新 msgId）再来。
+
+        注意：过期的邀请会一直躺在收件箱里，不能靠 TTL 反复重试，
+        否则每 10 分钟又会去撞一次 488。
+        """
         now = time.time()
-        # 顺手清掉太老的记录
+        # 顺手清掉太老的记录（只用于回收内存，不影响判定）
         for k in [k for k, v in self._invite_seen.items() if now - v["at"] > 3600]:
             self._invite_seen.pop(k, None)
 
@@ -545,7 +548,7 @@ class NomiMusic(Star):
         if not rec:
             self._invite_seen[key] = {"at": now, "tries": 1}
             return True
-        if rec["tries"] >= INVITE_MAX_TRIES and now - rec["at"] < INVITE_TTL:
+        if rec["tries"] >= INVITE_MAX_TRIES:
             return False
         rec["at"] = now
         rec["tries"] += 1
