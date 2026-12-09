@@ -730,6 +730,14 @@ class NomiMusic(Star):
         if sid == former:
             return f"现在就在放《{self._song_label(sid)}》，不用切。"
 
+        # 房间暂停（进度不走、seq 不涨）时，GOTO 不会被处理：服务端回 200，
+        # 但连 clientSeq 都不会推进。先确认手机在播，别白发命令。
+        if not await self._phone_is_playing():
+            return (
+                "手机那边现在是暂停的（进度不走），这种状态下切歌不会生效。"
+                "在手机上让它继续播放，再点一次。"
+            )
+
         # 关键：只有「列表内容真的变了」时，手机端才会重新同步并要求切歌。
         # 但服务端对加不进去的歌（需购买/版权限制）也会回 200 + result:true，
         # 版本号却不动 —— 所以必须回读确认这首歌真的进了列表。
