@@ -777,7 +777,7 @@ class NomiMusic(Star):
 
         # 命令发了 ≠ 歌切了：一起听的切歌要靠房间里"真在播"的那个客户端执行。
         # 实测：手机端有时要过好几秒才跟上，所以这里轮询最多 6 秒，别刚发完就下结论。
-        state = await self._wait_until(sid, seconds=12.0)
+        state = await self._wait_until(sid, seconds=20.0)
         if state.get("sid") == sid and state.get("moved"):
             await self._ensure_names([sid])
             self.song_id = sid
@@ -816,7 +816,7 @@ class NomiMusic(Star):
         status = str(second.get("status") or "").upper()
         return status == "PLAY" and second.get("progress", 0) > 0
 
-    async def _wait_until(self, sid: str, seconds: float = 12.0) -> dict:
+    async def _wait_until(self, sid: str, seconds: float = 20.0) -> dict:
         """轮询到目标歌真的开始播（进度在动），或者超时。
 
         Returns:
