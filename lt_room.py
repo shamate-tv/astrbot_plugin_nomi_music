@@ -61,6 +61,23 @@ class RoomOps:
         data = await self._raw().playlist(self.p.room_id)
         return self.p._playlist_ids(data), (data.get("playlist") or {})
 
+    async def is_stalled(self) -> bool:
+        """房间进度是不是停住了（手机只在本机放、没往房间上报）。
+
+        判据：连续三次读取，progress 和 seq 都没变化，且进度不为 0。
+        （进度为 0 是刚切歌的正常状态，不算停滞。）
+        """
+        a = await self.read_state()
+        await asyncio.sleep(2.0)
+        b = await self.read_state()
+        await asyncio.sleep(2.0)
+        c = await self.read_state()
+        frozen = (
+            a["progress"] == b["progress"] == c["progress"]
+            and a["seq"] == b["seq"] == c["seq"]
+        )
+        return frozen and c["progress"] > 0
+
     async def accept(self, room_id: str, inviter_id: str) -> dict:
         """接受邀请（原始协议）。"""
         r = await self._raw().accept(room_id, inviter_id)
@@ -216,6 +233,16 @@ class RoomOps:
 
         if sid == state["sid"]:
             return f"现在就在放《{label}》，不用切。"
+
+        if state["progress"] > 0 and await self.is_stalled():
+            logger.warning(
+                f"{TAG} 房间进度停滞：progress={state['progress']} seq={state['seq']}，命令不会被处理"
+            )
+            return (
+                f"房间的播放进度已经停住不动了（卡在 {state['progress'] // 1000} 秒），"
+                "说明手机端只在本机播放、没在房间里同步 —— 这种状态下网易云不会执行切歌。"
+                "请退出一起听、重新邀请一次，我进房后再点。"
+            )
 
         if not await self.ensure_in_list(sid, ids):
             return (
