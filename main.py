@@ -58,7 +58,7 @@ ACCEPT_COOLDOWN_DEFAULT = 0
 PLUGIN_NAME = "astrbot_plugin_nomi_music"
 
 # 构建标记：写进启动日志和点歌回复，用来确认"重载后到底跑的是哪份代码"
-BUILD = "b-00:10-nolimit"
+BUILD = "b-00:03-why"
 
 TAG = "[nomi_music]"
 
@@ -690,6 +690,12 @@ class NomiMusic(Star):
             return ""
         rid, iid, iname, key = inv
         if not self._invite_allowed(key):
+            # 手动 /一起听 时要把原因说清楚，别只回"没找到"
+            if force:
+                return (
+                    "这条一起听邀请已经失效或试过了（房间状态不是可加入），"
+                    "让对方重新邀请一次吧。"
+                )
             return ""
 
         # 先问一句「房间还在不在」：过期邀请直接判死，省掉一次注定失败的 accept。
