@@ -730,36 +730,94 @@ class NomiMusic(Star):
             return f"切歌失败：{self._err(r)}"
 
         # 命令发了 ≠ 歌切了：一起听的切歌要靠房间里"真在播"的那个客户端执行。
-        # 手机 App 退到后台/锁屏时，服务端照样回 200，但什么都不会发生；
-        # 更糟的是两端列表不同步时，服务端记录会变成目标歌、手机却还在放别的歌。
-        # 所以这里查两件事：记录是不是目标，以及进度有没有真的在走。
-        await asyncio.sleep(1.6)
-        first = await self._read_play_state()
-        await asyncio.sleep(1.4)
-        second = await self._read_play_state()
+        # 实测：手机端有时要过好几秒才跟上，所以这里轮询最多 6 秒，别刚发完就下结论。
+        state = await self._wait_until(sid, seconds=6.0)
+        if state.get("sid") == sid and state.get("moved"):
+            await self._ensure_names([sid])
+            self.song_id = sid
+            self.play_status = "PLAY"
+            self.progress_ms = state.get("progress", 0)
+            self.progress_at = time.time()
+            self.client_seq = seq + 1
+            self._snap_at = time.time()
+            self._playlist_key = ()  # 下一轮强制重读歌单
+            return f"已切到《{self._song_label(sid)}》"
 
-        now_sid = second.get("sid") or ""
-        moved = second.get("progress", 0) > first.get("progress", 0)
+        # 兜底：目标已在歌单里时，GOTO 有时会被手机端忽略。
+        # 把列表重排一下（目标挪到末尾）制造版本变化，再 GOTO 一次。
+        if sid in disp:
+            await self._readd_target(sid, disp)
+            await asyncio.sleep(1.5)
+            fresh = await self._read_play_state()
+            go2 = await self._post(
+                "listentogether/play/command",
+                roomId=self.room_id,
+                commandType="GOTO",
+                progress=0,
+                playStatus="PLAY",
+                formerSongId=fresh.get("sid") or former,
+                targetSongId=sid,
+                clientSeq=int(fresh.get("seq") or seq) + 1,
+            )
+            if (go2 or {}).get("code") == 200:
+                state = await self._wait_until(sid, seconds=6.0)
+                if state.get("sid") == sid and state.get("moved"):
+                    await self._ensure_names([sid])
+                    self.song_id = sid
+                    self.play_status = "PLAY"
+                    self.progress_ms = state.get("progress", 0)
+                    self.progress_at = time.time()
+                    self._playlist_key = ()
+                    return f"已切到《{self._song_label(sid)}》"
+
+        now_sid = state.get("sid") or ""
         if now_sid and now_sid != sid:
             return (
                 f"切歌命令发出去了，但手机端没执行（房间还停在《{self._song_label(now_sid)}》）。"
-                "多半是网易云 App 在后台/锁屏，把 App 切到前台再点一次。"
+                "确认一下网易云 App 在前台、没暂停；还不行就在手机上退出一起听房间重新邀请。"
             )
-        if now_sid == sid and not moved:
-            return (
-                f"房间记录已经切到《{self._song_label(sid)}》，但进度没在走 —— "
-                "手机端没真正开始播，两端可能不同步。建议在手机上退出一起听房间、重新邀请一次。"
-            )
+        return (
+            f"房间记录已经是《{self._song_label(sid)}》，但进度一直不动 —— "
+            "手机端没真正开始播（可能暂停了，或这首歌要会员）。"
+        )
 
-        await self._ensure_names([sid])
-        self.song_id = sid
-        self.play_status = "PLAY"
-        self.progress_ms = 0
-        self.progress_at = time.time()
-        self.client_seq = seq + 1
-        self._snap_at = time.time()
-        self._playlist_key = ()  # 下一轮强制重读歌单
-        return f"已切到《{self._song_label(sid)}》"
+    async def _wait_until(self, sid: str, seconds: float = 6.0) -> dict:
+        """轮询到目标歌真的开始播（进度在动），或者超时。
+
+        Returns:
+            {"sid": 最后一次读到的歌, "moved": 进度是否在增长, "progress": 最后一次进度, "seq": clientSeq}
+        """
+        deadline = time.time() + seconds
+        first = await self._read_play_state()
+        last = first
+        while time.time() < deadline:
+            await asyncio.sleep(1.0)
+            cur = await self._read_play_state()
+            if cur.get("sid") == sid and cur.get("progress", 0) > first.get("progress", 0):
+                return {**cur, "moved": True}
+            last = cur
+        return {**last, "moved": False}
+
+    async def _readd_target(self, sid: str, ids: list) -> dict:
+        """把目标歌挪到列表末尾并递增版本，制造一次"列表变化"。"""
+        my_uid = await self._get_my_uid()
+        st = await self._api("listentogether/sync/playlist/get", roomId=self.room_id)
+        data = (st or {}).get("data") or {}
+        playlist = data.get("playlist") or {}
+        if not playlist:
+            return {}
+        version = self._own_next_version(playlist, my_uid)
+        new_ids = [i for i in ids if str(i) != str(sid)] + [str(sid)]
+        joined = ",".join(new_ids)
+        return await self._post(
+            "listentogether/sync/list/command",
+            roomId=self.room_id,
+            commandType="ADD",
+            userId=my_uid,
+            version=version,
+            randomList=joined,
+            displayList=joined,
+        )
 
     async def _read_play_state(self) -> dict:
         """读一次房间当前播放记录，给"切歌是否真的生效"做校验用。"""
@@ -768,6 +826,7 @@ class NomiMusic(Star):
         return {
             "sid": str(cmd.get("targetSongId") or ""),
             "progress": int(cmd.get("progress") or 0),
+            "seq": int(cmd.get("clientSeq") or 0),
             "status": cmd.get("playStatus"),
         }
 
