@@ -126,6 +126,8 @@ class NomiMusic(Star):
         self._invite_seen = {}  # key -> {"at": ts, "tries": n}
         self._invite_poll_at = 0.0
         self._accept_cooldown_until = 0.0  # 被 491 风控后暂停接受邀请的截止时间
+        self._stall_ticks = 0  # 房间进度连续多少轮没动
+        self._last_tick_progress = -1
 
         # 写操作（点歌/切歌）单独一层，日志与重试都在里面
         self.room_ops = RoomOps(self)
@@ -435,6 +437,22 @@ class NomiMusic(Star):
             for u in (room.get("roomUsers") or [])
         ]
         await self._refresh_playlist()
+
+        # 房间瘫了（进度长时间不动、也没人推进 seq）就说明手机端已经不在这个房间里了，
+        # 这时要主动去找**新**的邀请并切过去 —— 否则会一直认为自己"已加入"。
+        if self.playlist and self.play_status in ("PLAY", "PAUSE"):
+            if self.progress_ms == self._last_tick_progress:
+                self._stall_ticks += 1
+            else:
+                self._stall_ticks = 0
+            self._last_tick_progress = self.progress_ms
+            if self._stall_ticks >= 6 and self.auto_accept:
+                logger.info(
+                    f"[nomi_music] 房间进度停了 {self._stall_ticks} 轮，尝试接新邀请"
+                )
+                self._stall_ticks = 0
+                await self._try_accept(force=True)
+
         # 刚切歌时服务端会先下发 STAY（手机还没真正开始播）：
         # 连着补读几次，抓到 PLAY 为止，别让「卡一下」持续到下一轮轮询。
         for _ in range(3):
@@ -458,6 +476,8 @@ class NomiMusic(Star):
         self._snap_at = 0.0
         self._progress_moving = False
         self._prev_progress = -1
+        self._stall_ticks = 0
+        self._last_tick_progress = -1
 
     async def _snapshot(self, max_age: float = 1.0) -> bool:
         """回答用户前把房间状态刷到足够新。
