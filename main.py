@@ -49,7 +49,7 @@ INVITE_POLL_GAP = 20
     "astrbot_plugin_nomi_music",
     "shamate-tv",
     "诺米一起听",
-    "1.1.0",
+    "1.1.1",
     "https://github.com/shamate-tv/astrbot_plugin_nomi_music",
 )
 class NomiMusic(Star):
@@ -570,6 +570,17 @@ class NomiMusic(Star):
         rid, iid, iname, key = inv
         if not self._invite_allowed(key):
             return ""
+
+        # 先问一句「房间还在不在」：过期邀请直接判死，省掉一次注定失败的 accept。
+        # 接口异常（返回空）时不拦，继续按老路走下去。
+        chk = await self._api("listentogether/room/check", roomId=rid)
+        info = (chk or {}).get("data") or {}
+        if info.get("joinable") is False:
+            self._invite_seen[key] = {"at": time.time(), "tries": INVITE_MAX_TRIES}
+            status = info.get("status") or "EXPIRED"
+            logger.info(f"[nomi_music] 邀请已失效（{status}），跳过 {rid}")
+            return "这条一起听邀请已经失效了，让对方重新邀请一次吧。"
+
         self.room_id = rid
         r = await self._post("listentogether/accept", roomId=rid, inviterId=iid)
         if (r or {}).get("code") == 200:
