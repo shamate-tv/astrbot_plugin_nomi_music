@@ -728,19 +728,25 @@ class NomiMusic(Star):
             return f"切歌失败：{self._err(r)}"
 
         # 命令发了 ≠ 歌切了：一起听的切歌要靠房间里"真在播"的那个客户端执行。
-        # 手机 App 退到后台/锁屏时，服务端照样回 200，但什么都不会发生。
+        # 手机 App 退到后台/锁屏时，服务端照样回 200，但什么都不会发生；
+        # 更糟的是两端列表不同步时，服务端记录会变成目标歌、手机却还在放别的歌。
+        # 所以这里查两件事：记录是不是目标，以及进度有没有真的在走。
         await asyncio.sleep(1.6)
-        chk = await self._api("listentogether/sync/playlist/get", roomId=self.room_id)
-        now_sid = str(
-            (((chk or {}).get("data") or {}).get("playCommand") or {}).get(
-                "targetSongId"
-            )
-            or ""
-        )
+        first = await self._read_play_state()
+        await asyncio.sleep(1.4)
+        second = await self._read_play_state()
+
+        now_sid = second.get("sid") or ""
+        moved = second.get("progress", 0) > first.get("progress", 0)
         if now_sid and now_sid != sid:
             return (
                 f"切歌命令发出去了，但手机端没执行（房间还停在《{self._song_label(now_sid)}》）。"
                 "多半是网易云 App 在后台/锁屏，把 App 切到前台再点一次。"
+            )
+        if now_sid == sid and not moved:
+            return (
+                f"房间记录已经切到《{self._song_label(sid)}》，但进度没在走 —— "
+                "手机端没真正开始播，两端可能不同步。建议在手机上退出一起听房间、重新邀请一次。"
             )
 
         await self._ensure_names([sid])
@@ -752,6 +758,16 @@ class NomiMusic(Star):
         self._snap_at = time.time()
         self._playlist_key = ()  # 下一轮强制重读歌单
         return f"已切到《{self._song_label(sid)}》"
+
+    async def _read_play_state(self) -> dict:
+        """读一次房间当前播放记录，给"切歌是否真的生效"做校验用。"""
+        d = await self._api("listentogether/sync/playlist/get", roomId=self.room_id)
+        cmd = ((d or {}).get("data") or {}).get("playCommand") or {}
+        return {
+            "sid": str(cmd.get("targetSongId") or ""),
+            "progress": int(cmd.get("progress") or 0),
+            "status": cmd.get("playStatus"),
+        }
 
     async def _search_one(self, keyword: str):
         """按关键词搜一首歌，返回 (song_id, 描述)。
