@@ -149,10 +149,24 @@
 (function () {
   "use strict";
 
-  var view = window.AstrBotPluginView;
+  var view = null;
   var pollTimer = null;
   var currentKey = "";
   var renewLeft = 1;   // 过期自动换码的次数
+
+  // AstrBot 把 bridge 脚本插在 </body> 前面，也就是本段脚本之后；
+  // 所以这里必须等一下，不能一上来就判「不在插件页里」。
+  function waitBridge(timeoutMs) {
+    return new Promise(function (resolve) {
+      var started = Date.now();
+      (function tick() {
+        var v = window.AstrBotPluginView || window.AstrBotPluginPage;
+        if (v && typeof v.apiGet === "function") return resolve(v);
+        if (Date.now() - started > timeoutMs) return resolve(null);
+        setTimeout(tick, 100);
+      })();
+    });
+  }
 
   function $(id) { return document.getElementById(id); }
 
@@ -281,13 +295,19 @@
   }
 
   async function boot() {
-    if (!view || typeof view.apiGet !== "function") {
+    view = await waitBridge(5000);
+    if (!view) {
       document.querySelector(".wrap").innerHTML =
-        '<div class="nobridge">这个页面要在 AstrBot 的插件页面里打开（WebUI → 插件 → 一起听 → 面板）。</div>';
+        '<div class="nobridge">这个页面要在 AstrBot 的插件页面里打开（WebUI → 插件 → 一起听 → 面板）。<br>' +
+        '如果你确实是从插件页进来的，按 Ctrl+F5 强制刷新一次；还不行说明 AstrBot 没把页面 bridge 注进来，告诉我版本号。</div>';
       return;
     }
     try {
-      await view.ready();
+      // 不在 iframe 里打开时 ready() 永远不 resolve，别让它卡住整页
+      await Promise.race([
+        view.ready(),
+        new Promise(function (r) { setTimeout(r, 2000); })
+      ]);
     } catch (e) { /* 有的版本没有 ready */ }
     $("btnScan").addEventListener("click", function () { renewLeft = 1; startQr(); });
     $("btnRefresh").addEventListener("click", function () { loadStatus(); });
