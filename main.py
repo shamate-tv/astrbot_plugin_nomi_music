@@ -53,7 +53,7 @@ PLUGIN_NAME = "astrbot_plugin_nomi_music"
     "astrbot_plugin_nomi_music",
     "shamate-tv",
     "诺米一起听",
-    "1.1.1",
+    "1.1.2-alpha",
     "https://github.com/shamate-tv/astrbot_plugin_nomi_music",
 )
 class NomiMusic(Star):
