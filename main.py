@@ -45,8 +45,9 @@ INVITE_MAX_TRIES = 2
 # 两次拉私信的最小间隔（秒），避免 10 秒一刷触发风控
 INVITE_POLL_GAP = 20
 
-# 被网易云风控（491）后安静多久再试（秒）
-ACCEPT_COOLDOWN = 1800
+# 收到 491 后安静多久再自动重试（秒）。实测不是账号级封禁，
+# 手动邀请照常能用，所以只做短暂退避，别升级成"封号"处理。
+ACCEPT_COOLDOWN = 300
 
 # 注册给 AstrBot 面板用的插件名（目录名）
 PLUGIN_NAME = "astrbot_plugin_nomi_music"
@@ -642,10 +643,8 @@ class NomiMusic(Star):
         force=True 时跳过节流（手动 /一起听 用），自动轮询走节流。
         """
         now = time.time()
-        if now < self._accept_cooldown_until:
-            left = int((self._accept_cooldown_until - now) / 60) + 1
-            if force:
-                return f"还在网易云风控冷却中，约 {left} 分钟后再试，别反复邀请。"
+        if now < self._accept_cooldown_until and not force:
+            # 只有自动轮询才退避；手动 /一起听 一律照常尝试
             return ""
         if not force and now - self._invite_poll_at < INVITE_POLL_GAP:
             return ""
@@ -681,15 +680,16 @@ class NomiMusic(Star):
             logger.info(f"[nomi_music] 已接受 {iname}({iid}) 的邀请，房间 {rid}")
             return f"已进入 {iname} 的一起听房间"
         if code == 491:
-            # 账号被网易云风控：继续重试只会更糟，安静地停一段时间
+            # 实测不是账号级封禁（手动邀请照常可用），只做短暂退避：
+            # 自动轮询 5 分钟内不再尝试，手动 /一起听 不受影响。
             self._accept_cooldown_until = time.time() + ACCEPT_COOLDOWN
             logger.warning(
-                "[nomi_music] 网易云风控（491），暂停接受邀请 %d 分钟"
+                "[nomi_music] 接受邀请返回 491，自动重试暂停 %d 分钟"
                 % (ACCEPT_COOLDOWN // 60)
             )
             return (
-                "网易云把这个号风控了（491），短时间内发起不了一起听。"
-                f"我先停 {ACCEPT_COOLDOWN // 60} 分钟不再尝试，期间别再反复邀请。"
+                "这次接受邀请被拒了（491）。可以自己手动点一下进房间，"
+                f"或者我 {ACCEPT_COOLDOWN // 60} 分钟后再自动试。"
             )
         logger.warning(f"[nomi_music] 接受邀请失败: {r or self._last_error}")
         return ""
