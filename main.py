@@ -727,23 +727,34 @@ class NomiMusic(Star):
         disp = self._playlist_ids(data)
         playlist = data.get("playlist") or {}
 
+        if sid == former:
+            return f"现在就在放《{self._song_label(sid)}》，不用切。"
+
+        # 关键：只有「列表内容真的变了」时，手机端才会重新同步并要求切歌。
+        # - 目标不在列表：直接追加（这一路实测 100% 成功）
+        # - 目标已在列表：先摘掉、再加回来（两次真实变化；只换顺序无效）
         if sid not in disp:
-            version = self._own_next_version(playlist, my_uid)
-            new_list = ",".join(disp + [sid])
-            add = await self._post(
-                "listentogether/sync/list/command",
-                roomId=self.room_id,
-                commandType="ADD",
-                userId=my_uid,
-                version=version,
-                randomList=new_list,
-                displayList=new_list,
-            )
+            add = await self._push_list(disp + [sid])
             if (add or {}).get("code") != 200 or not (
                 (add.get("data") or {}).get("result")
             ):
                 return f"加歌失败：{self._err(add)}"
             await asyncio.sleep(2)
+        else:
+            rest = [i for i in disp if str(i) != sid]
+            first = await self._push_list(rest)
+            if (first or {}).get("code") != 200:
+                return f"调整歌单失败：{self._err(first)}"
+            await asyncio.sleep(1.2)
+            second = await self._push_list(rest + [sid])
+            if (second or {}).get("code") != 200:
+                return f"把歌放回歌单失败：{self._err(second)}"
+            await asyncio.sleep(1.8)
+
+        # 列表动过之后重新读一次 seq/当前歌，别用旧值发 GOTO
+        now = await self._read_play_state()
+        former = now.get("sid") or former
+        seq = int(now.get("seq") or seq)
 
         r = await self._post(
             "listentogether/play/command",
@@ -771,33 +782,6 @@ class NomiMusic(Star):
             self._snap_at = time.time()
             self._playlist_key = ()  # 下一轮强制重读歌单
             return f"已切到《{self._song_label(sid)}》"
-
-        # 兜底：目标已在歌单里时，GOTO 有时会被手机端忽略。
-        # 把列表重排一下（目标挪到末尾）制造版本变化，再 GOTO 一次。
-        if sid in disp:
-            await self._readd_target(sid, disp)
-            await asyncio.sleep(1.5)
-            fresh = await self._read_play_state()
-            go2 = await self._post(
-                "listentogether/play/command",
-                roomId=self.room_id,
-                commandType="GOTO",
-                progress=0,
-                playStatus="PLAY",
-                formerSongId=fresh.get("sid") or former,
-                targetSongId=sid,
-                clientSeq=int(fresh.get("seq") or seq) + 1,
-            )
-            if (go2 or {}).get("code") == 200:
-                state = await self._wait_until(sid, seconds=6.0)
-                if state.get("sid") == sid and state.get("moved"):
-                    await self._ensure_names([sid])
-                    self.song_id = sid
-                    self.play_status = "PLAY"
-                    self.progress_ms = state.get("progress", 0)
-                    self.progress_at = time.time()
-                    self._playlist_key = ()
-                    return f"已切到《{self._song_label(sid)}》"
 
         now_sid = state.get("sid") or ""
         if now_sid and now_sid != sid:
@@ -827,8 +811,11 @@ class NomiMusic(Star):
             last = cur
         return {**last, "moved": False}
 
-    async def _readd_target(self, sid: str, ids: list) -> dict:
-        """把目标歌挪到列表末尾并递增版本，制造一次"列表变化"。"""
+    async def _push_list(self, ids: list) -> dict:
+        """把房间列表整份推上去（自己那条 version +1）。
+
+        每次调用都重新读一次 version，因为连续两次推送必须各自递增。
+        """
         my_uid = await self._get_my_uid()
         st = await self._api("listentogether/sync/playlist/get", roomId=self.room_id)
         data = (st or {}).get("data") or {}
@@ -836,8 +823,7 @@ class NomiMusic(Star):
         if not playlist:
             return {}
         version = self._own_next_version(playlist, my_uid)
-        new_ids = [i for i in ids if str(i) != str(sid)] + [str(sid)]
-        joined = ",".join(new_ids)
+        joined = ",".join(str(i) for i in ids)
         return await self._post(
             "listentogether/sync/list/command",
             roomId=self.room_id,
