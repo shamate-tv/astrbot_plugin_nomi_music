@@ -785,7 +785,7 @@ class NomiMusic(Star):
 
         # 命令发了 ≠ 歌切了：一起听的切歌要靠房间里"真在播"的那个客户端执行。
         # 实测：手机端有时要过好几秒才跟上，所以这里轮询最多 6 秒，别刚发完就下结论。
-        state = await self._wait_until(sid, seconds=6.0)
+        state = await self._wait_until(sid, seconds=12.0)
         if state.get("sid") == sid and state.get("moved"):
             await self._ensure_names([sid])
             self.song_id = sid
@@ -809,18 +809,22 @@ class NomiMusic(Star):
         )
 
     async def _phone_is_playing(self) -> bool:
-        """判断房间里那台手机是不是真的在播（进度在走）。
+        """判断房间里那台手机是不是真的在播。
 
-        实测：手机暂停/锁屏时，GOTO 一律被服务端假接受、不执行。
+        注意：服务端的 progress 是跳着更新的，1～2 秒窗口里可能没变化，
+        所以除了"进度在涨"，还要认「状态是 PLAY 且进度大于 0」。
         """
         first = await self._read_play_state()
-        await asyncio.sleep(1.2)
+        await asyncio.sleep(1.5)
         second = await self._read_play_state()
         if second.get("sid") != first.get("sid"):
-            return True  # 正在换歌，也算活着
-        return second.get("progress", 0) > first.get("progress", 0)
+            return True  # 正在换歌
+        if second.get("progress", 0) > first.get("progress", 0):
+            return True
+        status = str(second.get("status") or "").upper()
+        return status == "PLAY" and second.get("progress", 0) > 0
 
-    async def _wait_until(self, sid: str, seconds: float = 6.0) -> dict:
+    async def _wait_until(self, sid: str, seconds: float = 12.0) -> dict:
         """轮询到目标歌真的开始播（进度在动），或者超时。
 
         Returns:
@@ -838,9 +842,11 @@ class NomiMusic(Star):
         return {**last, "moved": False}
 
     async def _push_list(self, ids: list) -> dict:
-        """把房间列表整份推上去（自己那条 version +1）。
+        """把房间列表整份推上去。
 
-        每次调用都重新读一次 version，因为连续两次推送必须各自递增。
+        必须带上**完整**的版本数组（别人照抄服务端值、自己那条 +1）：
+        只带自己一条时，服务端会把另一端当成「版本缺失」，手机端判定列表作废、
+        不采信，后续 GOTO 一律不执行。本地 api-enhanced 的 versionJson 补丁就是为此。
         """
         my_uid = await self._get_my_uid()
         st = await self._api("listentogether/sync/playlist/get", roomId=self.room_id)
@@ -848,14 +854,26 @@ class NomiMusic(Star):
         playlist = data.get("playlist") or {}
         if not playlist:
             return {}
-        version = self._own_next_version(playlist, my_uid)
+        vers = playlist.get("version") or []
+        if isinstance(vers, dict):
+            vers = [vers]
+        full = []
+        for v in vers:
+            uid = str(v.get("userId") or "")
+            try:
+                ver = int(v.get("version") or 0)
+            except (TypeError, ValueError):
+                ver = 0
+            full.append({"userId": uid, "version": ver + 1 if uid == str(my_uid) else ver})
+        if not any(str(x["userId"]) == str(my_uid) for x in full):
+            full.append({"userId": str(my_uid), "version": 1})
+
         joined = ",".join(str(i) for i in ids)
         return await self._post(
             "listentogether/sync/list/command",
             roomId=self.room_id,
             commandType="ADD",
-            userId=my_uid,
-            version=version,
+            versionJson=json.dumps(full, ensure_ascii=False),
             randomList=joined,
             displayList=joined,
         )
