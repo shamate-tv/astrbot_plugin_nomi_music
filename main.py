@@ -4,7 +4,8 @@
     1. 自动接受「一起听」邀请，进入对方的房间；
     2. 读出房间当前播放的歌曲、播放进度，并定位到当前唱的歌词；
     3. 把这些真实数据通过 LLM 工具交给大模型，让 bot 能"陪聊"；
-    4. 换歌时主动发一条消息（可配置关掉）。
+    4. 换歌时主动发一条消息（可配置关掉）；
+    5. 在房间里点歌 / 切下一首 / 退出房间，并定期发心跳保持房间连接。
 
 依赖：
     需要一个可访问的网易云音乐 API 服务（本项目适配 api-enhanced / NeteaseCloudMusicApi
@@ -18,16 +19,18 @@
 
 import asyncio
 import json
+import os
 import re
 import time
 import urllib.parse
+from pathlib import Path
 
 import aiohttp
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import Plain
-from astrbot.api.star import Context, Star, register
+from astrbot.api.star import Context, Star, StarTools, register
 from astrbot.core.message.message_event_result import MessageChain
 
 # LRC 歌词行：[mm:ss.xx]歌词内容
@@ -36,12 +39,18 @@ LRC_RE = re.compile(r"\[(\d+):(\d+(?:\.\d+)?)\](.*)")
 # 邀请私信里 nativeUrl 中出现该关键字即认为是一起听邀请
 INVITE_KEYWORD = "listenTogether"
 
+# 同一条邀请最多尝试接受几次、多久内不再重复处理（秒）
+INVITE_MAX_TRIES = 2
+INVITE_TTL = 600
+# 两次拉私信的最小间隔（秒），避免 10 秒一刷触发风控
+INVITE_POLL_GAP = 20
+
 
 @register(
     "astrbot_plugin_nomi_music",
     "shamate-tv",
     "诺米一起听",
-    "1.0.0",
+    "1.1.0",
     "https://github.com/shamate-tv/astrbot_plugin_nomi_music",
 )
 class NomiMusic(Star):
@@ -58,17 +67,20 @@ class NomiMusic(Star):
 
         # ---- 配置项 ----
         self.api_base = str(cfg.get("api_base") or "http://127.0.0.1:3100").rstrip("/")
-        self.cookie_file = str(cfg.get("cookie_file") or "")
+        self.cookie_file = self._resolve_cookie_path(cfg.get("cookie_file"))
         self.poll_interval = max(5, int(cfg.get("poll_interval") or 10))
         self.auto_accept = bool(cfg.get("auto_accept", True))
         self.notify = bool(cfg.get("notify_on_song_change", True))
         self.notify_umo = str(cfg.get("notify_umo") or "")
+        self.heartbeat = bool(cfg.get("heartbeat", True))
+        self.heartbeat_interval = max(10, int(cfg.get("heartbeat_interval") or 20))
 
         # ---- 运行时状态 ----
         self.session = None  # aiohttp 会话
         self._task = None  # 后台轮询任务
         self._cookie_cache = ("", 0.0)
         self._my_uid = ""  # 自身账号 ID，用于过滤发给自己的私信
+        self._uid_at = 0.0
 
         self.in_room = False  # 是否已在房间里
         self.room_id = None
@@ -79,11 +91,68 @@ class NomiMusic(Star):
         self.progress_ms = 0  # 进度快照
         self.progress_at = 0.0  # 快照时间（用于推算实时进度）
         self.play_status = ""
+        self.client_seq = 0  # 房间播放命令序号
         self.playlist = []  # 房间歌单里的歌曲 ID
         self.last_umo = ""  # 最近一次交互的会话，用于主动推送
         self._song_cache = {}
         self._lyric_cache = {}
+        self._name_cache = {}  # 歌曲 ID -> "歌名 - 歌手"
         self._notified_song = None
+        self._playlist_key = ()
+
+        # 邀请去重与限流
+        self._invite_seen = {}  # key -> {"at": ts, "tries": n}
+        self._invite_poll_at = 0.0
+
+        # 心跳与接口健康
+        self._hb_at = 0.0
+        self._last_ok_at = 0.0
+        self._last_error = ""
+
+    # ------------------------------------------------------------------
+    # 配置与路径
+    # ------------------------------------------------------------------
+    def _resolve_cookie_path(self, raw_value) -> str:
+        """解析 cookie 文件路径。
+
+        兼容三种写法：
+            1. 留空 -> 插件数据目录下的 cookie.txt（默认）；
+            2. 相对路径 -> 相对 AstrBot 运行目录；
+            3. 绝对路径 -> 原样使用。
+        旧配置里可能残留 Linux 容器路径（/AstrBot/data/...），在 Windows 上
+        直接读不到；这时优先复用老目录（plugin_data/nomi_music）里已有的
+        cookie，免得为了换个路径还要重新登录一次。
+        """
+        raw = str(raw_value or "").strip()
+        default = Path(self._default_cookie_path())
+        # default 是 .../plugin_data/astrbot_plugin_nomi_music/cookie.txt，
+        # 1.0.x 的老目录是同级目录 plugin_data/nomi_music
+        legacy = default.parent.parent / "nomi_music" / "cookie.txt"
+
+        if not raw:
+            return str(legacy if legacy.exists() else default)
+        if os.name == "nt" and raw.startswith("/"):
+            pick = legacy if legacy.exists() else default
+            logger.warning(
+                f"[nomi_music] 配置里的 cookie_file 是 Linux 路径（{raw}），"
+                f"在 Windows 上不可用，已改用 {pick}"
+            )
+            return str(pick)
+
+        p = Path(raw)
+        if not p.is_absolute():
+            p = Path.cwd() / p
+        return str(p)
+
+    @staticmethod
+    def _default_cookie_path() -> str:
+        try:
+            return str(StarTools.get_data_dir("astrbot_plugin_nomi_music") / "cookie.txt")
+        except Exception:
+            # AstrBot 之外（单测/导入检查）拿不到数据目录时给个兜底
+            return str(
+                (Path.cwd() / "data" / "plugin_data" / "astrbot_plugin_nomi_music" / "cookie.txt")
+            )
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -92,7 +161,9 @@ class NomiMusic(Star):
         """插件启用时调用：建会话、起轮询。"""
         self.session = aiohttp.ClientSession()
         self._task = asyncio.create_task(self._loop())
-        logger.info("[nomi_music] 一起听插件已启动")
+        logger.info(
+            f"[nomi_music] 一起听插件已启动（api={self.api_base}，cookie={self.cookie_file}）"
+        )
 
     async def terminate(self):
         """插件停用时调用：清理协程与会话，避免任务泄漏。"""
@@ -119,35 +190,65 @@ class NomiMusic(Star):
             with open(self.cookie_file, encoding="utf-8") as f:
                 ck = f.read().strip()
         except Exception as e:
-            logger.warning(
-                f"[nomi_music] 读取 cookie 失败（请在配置里填写正确路径）: {e}"
-            )
+            logger.warning(f"[nomi_music] 读取 cookie 失败（{self.cookie_file}）: {e}")
         self._cookie_cache = (ck, now)
         return ck
 
-    async def _api(self, path: str, **params) -> dict:
-        """调用网易云 API 服务。所有失败都返回空 dict，绝不抛出，避免拖垮轮询。"""
-        if self.session is None:
+    async def _request(self, path: str, params: dict = None, form: dict = None) -> dict:
+        """调用网易云 API 服务。
+
+        所有失败都返回空 dict（并记下最后一次错误），绝不抛出，避免拖垮轮询。
+        form 为 None 时走 GET，否则走 POST。
+        """
+        if self.session is None or self.session.closed:
             self.session = aiohttp.ClientSession()
-        params["cookie"] = self._cookie()
+        q = dict(params or {})
+        q["cookie"] = self._cookie()
         url = f"{self.api_base}/{path.lstrip('/')}"
         try:
-            async with self.session.get(
-                url, params=params, timeout=aiohttp.ClientTimeout(total=20)
-            ) as resp:
-                return await resp.json(content_type=None)
+            timeout = aiohttp.ClientTimeout(total=20)
+            if form is None:
+                async with self.session.get(url, params=q, timeout=timeout) as resp:
+                    data = await resp.json(content_type=None)
+            else:
+                async with self.session.post(
+                    url, params=q, data=form, timeout=timeout
+                ) as resp:
+                    data = await resp.json(content_type=None)
+            if not isinstance(data, dict):
+                raise ValueError(f"返回不是 JSON 对象：{str(data)[:80]}")
+            self._last_ok_at = time.time()
+            self._last_error = ""
+            return data
         except Exception as e:
+            self._last_error = f"{path}: {e}"
             logger.warning(f"[nomi_music] 请求 {path} 失败: {e}")
             return {}
 
+    async def _api(self, path: str, **params) -> dict:
+        """GET 版调用。"""
+        return await self._request(path, params=params)
+
+    async def _post(self, path: str, **form) -> dict:
+        """POST 版调用（一起听的命令类接口都是表单 POST）。"""
+        return await self._request(path, form=form)
+
     async def _get_my_uid(self) -> str:
-        """查询自身账号 ID，用于从私信里筛出给自己的消息。只查一次并缓存。"""
-        if self._my_uid:
+        """查询自身账号 ID，用于从私信里筛出给自己的消息。缓存 5 分钟。
+
+        没有 cookie 时接口也可能吐出某个账号，这里先要求本地 cookie 里有
+        MUSIC_U，避免拿别人的 uid 去匹配私信。
+        """
+        if self._my_uid and time.time() - self._uid_at < 300:
             return self._my_uid
+        if "MUSIC_U=" not in self._cookie():
+            logger.warning("[nomi_music] 没有可用的网易云 cookie，跳过账号查询")
+            return ""
         d = await self._api("user/account")
         uid = str(((d or {}).get("account") or {}).get("id") or "")
         if uid:
             self._my_uid = uid
+            self._uid_at = time.time()
         return uid
 
     def _eff_progress_ms(self) -> int:
@@ -169,6 +270,68 @@ class NomiMusic(Star):
                 break
         return cur, nxt
 
+    @staticmethod
+    def _playlist_ids(data: dict) -> list:
+        """从 sync/playlist/get 的返回里取出歌曲 ID 列表。
+
+        displayList.result 里的元素历史上出现过两种形态：
+        纯 ID（数字/字符串）或 {"songId": ...} 这样的对象，这里都兼容。
+        """
+        disp = ((data.get("playlist") or {}).get("displayList") or {}).get("result") or []
+        out = []
+        for x in disp:
+            if isinstance(x, dict):
+                sid = x.get("songId") or x.get("id") or x.get("songid")
+                if sid:
+                    out.append(str(sid))
+            elif x:
+                out.append(str(x))
+        return out
+
+    @staticmethod
+    def _own_next_version(playlist: dict, my_uid: str) -> int:
+        """计算自己这条列表版本号的下一个值。
+
+        一起听的列表同步靠「每个用户持一个 version」，发命令时必须把自己那条
+        加一，否则服务端收下 200、对方客户端却当成旧列表不刷新。
+        """
+        vers = playlist.get("version") or []
+        if isinstance(vers, dict):
+            vers = [vers]
+        for v in vers:
+            if str(v.get("userId")) == str(my_uid):
+                try:
+                    return int(v.get("version") or 0) + 1
+                except (TypeError, ValueError):
+                    return 1
+        return 1
+
+    async def _ensure_names(self, sids: list):
+        """批量补齐「歌曲 ID -> 歌名 - 歌手」，失败不影响主流程。"""
+        missing = [s for s in sids if s and s not in self._name_cache][:10]
+        if not missing:
+            return
+        d = await self._api("song/detail", ids=",".join(missing))
+        for s in (d or {}).get("songs") or []:
+            sid = str(s.get("id") or "")
+            if not sid:
+                continue
+            artists = "/".join(
+                a.get("name", "") for a in (s.get("ar") or s.get("artists") or [])
+            )
+            name = s.get("name") or "未知歌曲"
+            self._name_cache[sid] = f"{name} - {artists}" if artists else name
+
+    def _song_label(self, sid: str) -> str:
+        return self._name_cache.get(str(sid)) or f"歌曲 {sid}"
+
+    def _err(self, d) -> str:
+        """把接口返回压成一句人话错误，方便直接回给用户。"""
+        if isinstance(d, dict) and d.get("code") is not None:
+            msg = d.get("message") or d.get("msg") or ""
+            return f"code={d.get('code')} {msg}".strip()
+        return self._last_error or "接口无返回"
+
     # ------------------------------------------------------------------
     # 后台轮询
     # ------------------------------------------------------------------
@@ -187,17 +350,15 @@ class NomiMusic(Star):
     async def _tick(self):
         """一轮检查：不在房间就尝试收邀请，在房间里就刷新歌曲。"""
         st = await self._api("listentogether/status")
-        data = (st or {}).get("data") or {}
+        if not st:
+            # 接口异常时保持现状，不要把"请求失败"误判成"已经离开房间"
+            return
+        data = st.get("data") or {}
 
         if not data.get("inRoom"):
             if self.in_room:
                 logger.info("[nomi_music] 已离开房间或房间已失效")
-            self.in_room = False
-            self.room_id = None
-            self.room_users = []
-            self.song_id = None
-            self.song = None
-            self.lyric_lines = []
+            self._reset_room()
             if self.auto_accept:
                 await self._try_accept()
             return
@@ -216,22 +377,43 @@ class NomiMusic(Star):
             for u in (room.get("roomUsers") or [])
         ]
         await self._refresh_playlist()
+        await self._heartbeat()
+
+    def _reset_room(self):
+        self.in_room = False
+        self.room_id = None
+        self.room_users = []
+        self.song_id = None
+        self.song = None
+        self.lyric_lines = []
+        self.playlist = []
+        self._playlist_key = ()
+        self.client_seq = 0
+        self._hb_at = 0.0
 
     async def _refresh_playlist(self):
         """拉取房间歌单与播放状态，发现换歌则触发一次处理。"""
         pl = await self._api("listentogether/sync/playlist/get", roomId=self.room_id)
-        data = (pl or {}).get("data") or {}
+        if not pl:
+            return
+        data = pl.get("data") or {}
+        if not data:
+            return
         cmd = data.get("playCommand") or {}
 
         sid = str(cmd.get("targetSongId") or "")
         self.progress_ms = int(cmd.get("progress") or 0)
         self.progress_at = time.time()
         self.play_status = str(cmd.get("playStatus") or "")
+        self.client_seq = int(cmd.get("clientSeq") or 0)
 
-        disp = ((data.get("playlist") or {}).get("displayList") or {}).get(
-            "result"
-        ) or []
-        self.playlist = [str(x) for x in disp]
+        disp = self._playlist_ids(data)
+        key = tuple(disp)
+        if key != self._playlist_key:
+            self._playlist_key = key
+            self.playlist = disp
+            # 歌单变化时批量补歌名，供 music_room 展示
+            await self._ensure_names(disp[:10])
 
         if not sid:
             return
@@ -257,6 +439,10 @@ class NomiMusic(Star):
             }
             self._song_cache[sid] = info
         self.song = info
+        self._name_cache.setdefault(
+            sid,
+            f"{info['name']} - {info['artists']}" if info["artists"] else info["name"],
+        )
 
         lines = self._lyric_cache.get(sid)
         if lines is None:
@@ -286,6 +472,26 @@ class NomiMusic(Star):
         s = self.song
         await self._send(f"🎵 换歌了：**{s['name']}** — {s['artists']}")
 
+    async def _heartbeat(self):
+        """定期上报自己的播放位置，让房间把 bot 当成还活着的参与者。"""
+        if not (self.heartbeat and self.in_room and self.room_id and self.song_id):
+            return
+        now = time.time()
+        if now - self._hb_at < self.heartbeat_interval:
+            return
+        self._hb_at = now
+        progress = self._eff_progress_ms()
+        # 歌已经播完但状态还没变时，进度别无限往前跑
+        if self.song and self.song.get("duration"):
+            progress = min(progress, self.song["duration"] * 1000)
+        await self._post(
+            "listentogether/heatbeat",
+            roomId=self.room_id,
+            songId=self.song_id,
+            playStatus=self.play_status or "PLAY",
+            progress=progress,
+        )
+
     # ------------------------------------------------------------------
     # 邀请处理
     # ------------------------------------------------------------------
@@ -296,19 +502,20 @@ class NomiMusic(Star):
         房间号与邀请人 ID 编码在该私信的 generalMsg.nativeUrl 里。
 
         Returns:
-            (room_id, inviter_id, inviter_name)，找不到则返回 None 或三元素 None 组。
+            (room_id, inviter_id, inviter_name, dedupe_key)，找不到返回 None。
         """
         my_id = await self._get_my_uid()
-        d = await self._api("msg/private", limit=10)
+        if not my_id:
+            return None
+        d = await self._api("msg/private", limit=5)
         for m in (d or {}).get("msgs") or []:
             u = m.get("user") or {}
-            if my_id and str(u.get("toUserId")) != my_id:
+            if str(u.get("toUserId")) != my_id:
                 continue  # 只看发给自己的私信
             try:
                 # lastMsg 是「JSON 里套 JSON」：外层 {msgId, msg}，内层才是真正的消息体
-                inner = json.loads(
-                    json.loads(u.get("lastMsg") or "{}").get("msg") or "{}"
-                )
+                outer = json.loads(u.get("lastMsg") or "{}")
+                inner = json.loads(outer.get("msg") or "{}")
             except Exception:
                 continue
             gm = inner.get("generalMsg") or {}
@@ -323,24 +530,176 @@ class NomiMusic(Star):
             iid = (q.get("inviterId") or [None])[0]
             iname = (q.get("inviterName") or [""])[0]
             if rid and iid:
-                return rid, iid, iname
+                key = f"{outer.get('msgId') or ''}:{rid}:{iid}"
+                return rid, iid, iname, key
         return None
 
-    async def _try_accept(self) -> str:
-        """找到邀请并接受，返回给用户看的提示语。"""
+    def _invite_allowed(self, key: str) -> bool:
+        """同一条邀请限流：过期/失败的邀请不要每轮都重试。"""
+        now = time.time()
+        # 顺手清掉太老的记录
+        for k in [k for k, v in self._invite_seen.items() if now - v["at"] > 3600]:
+            self._invite_seen.pop(k, None)
+
+        rec = self._invite_seen.get(key)
+        if not rec:
+            self._invite_seen[key] = {"at": now, "tries": 1}
+            return True
+        if rec["tries"] >= INVITE_MAX_TRIES and now - rec["at"] < INVITE_TTL:
+            return False
+        rec["at"] = now
+        rec["tries"] += 1
+        return True
+
+    async def _try_accept(self, force: bool = False) -> str:
+        """找到邀请并接受，返回给用户看的提示语。
+
+        force=True 时跳过节流（手动 /一起听 用），自动轮询走节流。
+        """
+        now = time.time()
+        if not force and now - self._invite_poll_at < INVITE_POLL_GAP:
+            return ""
+        self._invite_poll_at = now
+
         inv = await self._find_invite()
         if not inv:
             return ""
-        rid, iid, iname = inv
+        rid, iid, iname, key = inv
+        if not self._invite_allowed(key):
+            return ""
         self.room_id = rid
-        r = await self._api("listentogether/accept", roomId=rid, inviterId=iid)
+        r = await self._post("listentogether/accept", roomId=rid, inviterId=iid)
         if (r or {}).get("code") == 200:
             self.in_room = True
             self._notified_song = None
             logger.info(f"[nomi_music] 已接受 {iname}({iid}) 的邀请，房间 {rid}")
             return f"已进入 {iname} 的一起听房间"
-        logger.warning(f"[nomi_music] 接受邀请失败: {r}")
+        logger.warning(f"[nomi_music] 接受邀请失败: {r or self._last_error}")
         return ""
+
+    # ------------------------------------------------------------------
+    # 房间写入（点歌 / 下一首 / 离开）
+    # ------------------------------------------------------------------
+    async def _play_song(self, sid: str) -> str:
+        """把一首歌加进房间歌单并切过去。
+
+        顺序（照 VPS-HTTP 方案）：
+            1. 先读一次房间状态，拿到当前歌、clientSeq、歌单和版本号；
+            2. 目标不在歌单里就发 ADD（自己那条 version 必须 +1）；
+            3. 等 2 秒让对方客户端同步列表，再发 GOTO 切歌。
+        任何一步失败都把原因说清楚，不假装成功。
+        """
+        if not self.in_room or not self.room_id:
+            return "当前不在一起听房间，先让对方邀请我。"
+        sid = str(sid or "").strip()
+        if not sid:
+            return "没有有效的歌曲 ID。"
+
+        my_uid = await self._get_my_uid()
+        if not my_uid:
+            return "读不到自己的网易云账号 ID，无法操作房间（先检查 cookie）。"
+
+        st = await self._api("listentogether/sync/playlist/get", roomId=self.room_id)
+        data = (st or {}).get("data") or {}
+        if not data:
+            return f"读不到房间歌单，操作取消（{self._err(st)}）。"
+
+        cmd = data.get("playCommand") or {}
+        former = str(cmd.get("targetSongId") or "")
+        seq = int(cmd.get("clientSeq") or 0)
+        disp = self._playlist_ids(data)
+        playlist = data.get("playlist") or {}
+
+        if sid not in disp:
+            version = self._own_next_version(playlist, my_uid)
+            new_list = ",".join(disp + [sid])
+            add = await self._post(
+                "listentogether/sync/list/command",
+                roomId=self.room_id,
+                commandType="ADD",
+                userId=my_uid,
+                version=version,
+                randomList=new_list,
+                displayList=new_list,
+            )
+            if (add or {}).get("code") != 200 or not (
+                (add.get("data") or {}).get("result")
+            ):
+                return f"加歌失败：{self._err(add)}"
+            await asyncio.sleep(2)
+
+        r = await self._post(
+            "listentogether/play/command",
+            roomId=self.room_id,
+            commandType="GOTO",
+            progress=0,
+            playStatus="PLAY",
+            formerSongId=former,
+            targetSongId=sid,
+            clientSeq=seq + 1,
+        )
+        if (r or {}).get("code") != 200:
+            return f"切歌失败：{self._err(r)}"
+
+        await self._ensure_names([sid])
+        self.song_id = sid
+        self.play_status = "PLAY"
+        self.progress_ms = 0
+        self.progress_at = time.time()
+        self.client_seq = seq + 1
+        self._playlist_key = ()  # 下一轮强制重读歌单
+        return f"已切到《{self._song_label(sid)}》"
+
+    async def _search_one(self, keyword: str):
+        """按关键词搜一首歌，返回 (song_id, 描述)。
+
+        取前 5 条，优先歌名与关键词完全一致的那条（只取 1 条很容易搜到
+        翻唱/伴奏），没有精确匹配再退回第一条。
+        """
+        d = await self._api("search", keywords=keyword, limit=5, type=1)
+        if not d:
+            d = await self._api("cloudsearch", keywords=keyword, limit=5, type=1)
+        songs = (((d or {}).get("result") or {}).get("songs")) or []
+        if not songs:
+            return None, ""
+
+        want = keyword.strip().lower()
+        s = next(
+            (x for x in songs if str(x.get("name") or "").strip().lower() == want),
+            songs[0],
+        )
+        sid = str(s.get("id") or "")
+        artists = "/".join(
+            a.get("name", "") for a in (s.get("ar") or s.get("artists") or [])
+        )
+        name = s.get("name") or "未知歌曲"
+        if sid:
+            self._name_cache[sid] = f"{name} - {artists}" if artists else name
+        return sid, f"{name} - {artists}" if artists else name
+
+    async def _next_song(self) -> str:
+        """切到房间歌单里的下一首。"""
+        if not self.in_room:
+            return "当前不在一起听房间。"
+        if not self.playlist or not self.song_id:
+            return "还没读到房间歌单，等下一轮刷新再试。"
+        if self.song_id not in self.playlist:
+            return "当前歌不在歌单里，没法判断下一首。"
+        i = self.playlist.index(self.song_id)
+        if i + 1 >= len(self.playlist):
+            return "已经是歌单最后一首了。"
+        return await self._play_song(self.playlist[i + 1])
+
+    async def _leave_room(self) -> str:
+        """退出一起听房间。"""
+        if not self.in_room or not self.room_id:
+            return "当前不在一起听房间。"
+        rid = self.room_id
+        r = await self._post("listentogether/end", roomId=rid)
+        if (r or {}).get("code") == 200:
+            self._reset_room()
+            return "已退出一起听房间。"
+        return f"退出失败：{self._err(r)}"
 
     # ------------------------------------------------------------------
     # 主动发消息
@@ -391,25 +750,65 @@ class NomiMusic(Star):
         self.last_umo = event.unified_msg_origin
         if not self.in_room:
             return "当前不在任何一起听房间。"
+
         nxt = []
+        pos = 0
         if self.song_id and self.song_id in self.playlist:
-            i = self.playlist.index(self.song_id)
-            nxt = self.playlist[i + 1 : i + 4]
-        return (
-            f"房间号：{self.room_id}\n"
-            f"房间成员：{'、'.join(self.room_users) or '未知'}\n"
-            f"歌单共 {len(self.playlist)} 首\n"
-            f"接下来：{', '.join(nxt) if nxt else '（到头了）'}"
-        )
+            pos = self.playlist.index(self.song_id) + 1
+            nxt = self.playlist[pos : pos + 4]
+        if nxt:
+            await self._ensure_names(nxt)
+
+        lines = [
+            f"房间号：{self.room_id}",
+            f"房间成员：{'、'.join(self.room_users) or '未知'}",
+            f"歌单共 {len(self.playlist)} 首"
+            + (f"（当前第 {pos} 首）" if pos else ""),
+        ]
+        if nxt:
+            lines.append("接下来：")
+            for i, sid in enumerate(nxt, 1):
+                lines.append(f"{i}. {self._song_label(sid)}")
+        else:
+            lines.append("接下来：（到头了）")
+        return "\n".join(lines)
+
+    @filter.llm_tool("music_play")
+    async def music_play(self, event: AstrMessageEvent, song: str):
+        """在网易云「一起听」房间里点一首歌：加进房间歌单并切过去。
+        当对方让你点歌、想换一首、或者你想主动换首歌听时调用。
+
+        Args:
+            song(string): 歌名，或「歌名 歌手」
+        """
+        self.last_umo = event.unified_msg_origin
+        sid, label = await self._search_one(song)
+        if not sid:
+            return f"没搜到「{song}」，换个关键词试试。"
+        msg = await self._play_song(sid)
+        return f"{msg}（目标：{label}）".strip()
 
     # ------------------------------------------------------------------
     # 指令
     # ------------------------------------------------------------------
+    @staticmethod
+    def _arg(event: AstrMessageEvent, *names: str) -> str:
+        """取出指令后面的参数（兼容带不带 /）。"""
+        s = (event.message_str or "").strip()
+        if s.startswith("/"):
+            s = s[1:].strip()
+        for n in names:
+            n = n.lstrip("/")
+            if s.startswith(n):
+                return s[len(n) :].strip()
+        parts = s.split(maxsplit=1)
+        return parts[1].strip() if len(parts) > 1 else ""
+
     @filter.command("一起听")
     async def cmd_join(self, event: AstrMessageEvent):
         """手动接受最近的一起听邀请。"""
         self.last_umo = event.unified_msg_origin
-        msg = await self._try_accept()
+        msg = await self._try_accept(force=True)
         yield event.plain_result(
             msg or "没找到有效的一起听邀请，请先在网易云 App 里邀请你的 bot 账号。"
         )
@@ -427,3 +826,92 @@ class NomiMusic(Star):
         if cur:
             txt += f"\n正唱到：{cur}"
         yield event.plain_result(txt)
+
+    @filter.command("音乐状态")
+    async def cmd_health(self, event: AstrMessageEvent):
+        """检查网易云接口、cookie、账号和房间连接是否正常。"""
+        self.last_umo = event.unified_msg_origin
+        yield event.plain_result(await self._health_text())
+
+    @filter.command("点歌")
+    async def cmd_request_song(self, event: AstrMessageEvent):
+        """在房间里点一首歌：/点歌 歌名"""
+        self.last_umo = event.unified_msg_origin
+        kw = self._arg(event, "点歌")
+        if not kw:
+            yield event.plain_result("用法：/点歌 歌名")
+            return
+        sid, label = await self._search_one(kw)
+        if not sid:
+            yield event.plain_result(f"没搜到「{kw}」。")
+            return
+        msg = await self._play_song(sid)
+        yield event.plain_result(f"{msg}\n目标：{label}")
+
+    @filter.command("下一首")
+    async def cmd_next(self, event: AstrMessageEvent):
+        """切到房间歌单的下一首。"""
+        self.last_umo = event.unified_msg_origin
+        yield event.plain_result(await self._next_song())
+
+    @filter.command("一起听离开")
+    async def cmd_leave(self, event: AstrMessageEvent):
+        """退出一起听房间。"""
+        self.last_umo = event.unified_msg_origin
+        yield event.plain_result(await self._leave_room())
+
+    # ------------------------------------------------------------------
+    # 自检
+    # ------------------------------------------------------------------
+    async def _health_text(self) -> str:
+        """拼一份人话版自检报告，用来区分「接口挂了」「cookie 失效」「没在房间」。"""
+        lines = [f"接口地址：{self.api_base}"]
+
+        # 1. cookie 文件
+        p = self.cookie_file
+        if os.path.exists(p):
+            st = os.stat(p)
+            updated = time.strftime("%Y-%m-%d %H:%M", time.localtime(st.st_mtime))
+            ck = self._cookie()
+            has_u = "MUSIC_U=" in ck
+            lines.append(f"cookie 文件：✅ {p}（{st.st_size} 字节，{updated}）")
+            lines.append(f"MUSIC_U：{'✅ 有' if has_u else '❌ 缺（需要重新登录）'}")
+        else:
+            lines.append(f"cookie 文件：❌ 不存在 {p}")
+
+        # 2. 接口 + 账号（强制刷新一次账号信息）
+        # 注意：没有 cookie 时接口也可能返回某个账号（服务端匿名态），
+        # 所以先看本地 cookie 有没有 MUSIC_U，再拿接口结果交叉确认。
+        ck_ok = False
+        if os.path.exists(p):
+            ck_ok = "MUSIC_U=" in self._cookie()
+        if not ck_ok:
+            lines.append("账号：❌ 没有可用的 cookie（先按 README 扫码登录并写入 cookie 文件）")
+        else:
+            self._my_uid = ""
+            d = await self._api("user/account")
+            acct = (d or {}).get("account") or {}
+            prof = (d or {}).get("profile") or {}
+            if acct.get("id"):
+                name = prof.get("nickname") or "?"
+                lines.append(f"账号：✅ {name}（uid {acct.get('id')}）")
+            else:
+                reason = self._last_error or "接口返回里没有账号信息（cookie 可能已失效）"
+                lines.append(f"账号：❌ {reason}")
+
+        # 3. 房间
+        if self.in_room:
+            s = self.song or {}
+            lines.append(
+                f"房间：✅ 在房间里（{self.room_id}），"
+                f"当前《{s.get('name', '?')}》— {s.get('artists', '?')}"
+            )
+        else:
+            lines.append("房间：— 当前不在房间")
+
+        # 4. 运行参数
+        lines.append(
+            f"参数：轮询 {self.poll_interval}s / 自动接受 {'开' if self.auto_accept else '关'} / "
+            f"心跳 {'开' if self.heartbeat else '关'}（{self.heartbeat_interval}s）"
+        )
+        return "\n".join(lines)

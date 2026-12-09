@@ -6,10 +6,10 @@
     "hint": "例如 http://127.0.0.1:3100 或 http://192.168.1.10:3100"
   },
   "cookie_file": {
-    "description": "网易云账号 cookie 文件路径（把 MUSIC_U=xxx; __csrf=yyy 存成一个文件）",
+    "description": "网易云账号 cookie 文件路径（留空 = 插件数据目录下的 cookie.txt）",
     "type": "string",
-    "default": "data/plugin_data/nomi_music/cookie.txt",
-    "hint": "建议放在 AstrBot 的 data 目录下，避免插件更新时被覆盖"
+    "default": "",
+    "hint": "可填绝对路径，或相对 AstrBot 运行目录的路径；留空时用 data/plugin_data/astrbot_plugin_nomi_music/cookie.txt"
   },
   "poll_interval": {
     "description": "轮询一起听房间的间隔（秒）。越小越实时，但请求也越多；不建议低于 10 秒",
@@ -30,5 +30,15 @@
     "description": "切歌提醒发往哪个会话（留空 = 最近一次跟 bot 说话的会话）",
     "type": "string",
     "default": ""
+  },
+  "heartbeat": {
+    "description": "在房间里定期发送心跳，保持房间连接（房间约 30 分钟会失效）",
+    "type": "bool",
+    "default": true
+  },
+  "heartbeat_interval": {
+    "description": "心跳间隔（秒），不建议低于 10 秒",
+    "type": "int",
+    "default": 20
   }
 }
