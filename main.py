@@ -53,7 +53,7 @@ ACCEPT_COOLDOWN = 300
 PLUGIN_NAME = "astrbot_plugin_nomi_music"
 
 # 构建标记：写进启动日志和点歌回复，用来确认"重载后到底跑的是哪份代码"
-BUILD = "b-23:33"
+BUILD = "b-23:36"
 
 
 @register(
@@ -746,8 +746,9 @@ class NomiMusic(Star):
             ) or {}).get("data") or {})
             if sid not in after:
                 return (
-                    f"《{self._song_label(sid)}》加不进一起听歌单（网易云回了成功但列表没变），"
-                    "通常是要购买/会员或版权限制，换一首试试。"
+                    f"《{self._song_label(sid)}》这次没能进一起听歌单：网易云回了成功，但列表没变。"
+                    "常见原因是这个房间已经被改太多次列表（短时间频繁点歌），"
+                    "或者这首歌要购买/会员。退出一起听重进一次通常就好了。"
                 )
         else:
             # 已在歌单里：不要再动列表！
