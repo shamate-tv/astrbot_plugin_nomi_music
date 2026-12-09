@@ -72,6 +72,7 @@ class NomiMusic(Star):
         self.api_base = str(cfg.get("api_base") or "http://127.0.0.1:3100").rstrip("/")
         self.cookie_file = self._resolve_cookie_path(cfg.get("cookie_file"))
         self.poll_interval = max(5, int(cfg.get("poll_interval") or 10))
+        self.active_poll_interval = max(3, int(cfg.get("active_poll_interval") or 5))
         self.auto_accept = bool(cfg.get("auto_accept", True))
         self.notify = bool(cfg.get("notify_on_song_change", True))
         self.notify_umo = str(cfg.get("notify_umo") or "")
@@ -314,6 +315,21 @@ class NomiMusic(Star):
                     return 1
         return 1
 
+    def _play_status_text(self) -> str:
+        """把房间的 playStatus 翻成人话。
+
+        STAY 是真实存在的状态：刚切歌、手机还没真正开始播时服务端会先给 STAY，
+        以前一律写成「暂停」，看起来像卡住了。
+        """
+        s = (self.play_status or "").upper()
+        if not s:
+            return "待读取"
+        return {
+            "PLAY": "播放中",
+            "PAUSE": "暂停",
+            "STAY": "待播放（刚切歌，手机还没开始播）",
+        }.get(s, f"未知（{s}）")
+
     async def _ensure_names(self, sids: list):
         """批量补齐「歌曲 ID -> 歌名 - 歌手」，失败不影响主流程。"""
         missing = [s for s in sids if s and s not in self._name_cache][:10]
@@ -353,7 +369,10 @@ class NomiMusic(Star):
                 raise
             except Exception as e:
                 logger.warning(f"[nomi_music] 轮询异常: {e}")
-            await asyncio.sleep(self.poll_interval)
+            # 在房间里刷得更勤一点：切歌后状态变化快，等 10 秒才更新会显得很迟钝
+            await asyncio.sleep(
+                self.active_poll_interval if self.in_room else self.poll_interval
+            )
 
     async def _tick(self):
         """一轮检查：不在房间就尝试收邀请，在房间里就刷新歌曲。"""
@@ -385,6 +404,11 @@ class NomiMusic(Star):
             for u in (room.get("roomUsers") or [])
         ]
         await self._refresh_playlist()
+        if self.play_status not in ("PLAY", "PAUSE"):
+            # 刚切歌时服务端会先下发 STAY（手机还没真正开始播），
+            # 隔一下再读一次，别等下一轮 5~10 秒才更新。
+            await asyncio.sleep(1.2)
+            await self._refresh_playlist()
         await self._heartbeat()
 
     def _reset_room(self):
@@ -777,7 +801,7 @@ class NomiMusic(Star):
             f"歌手：{s['artists']}",
             f"专辑：{s['album']}",
             f"进度：{self._eff_progress_ms() / 1000:.0f} 秒 / 共 {s['duration']} 秒",
-            f"播放状态：{'播放中' if self.play_status == 'PLAY' else '暂停'}",
+            f"播放状态：{self._play_status_text()}",
             f"一起听的人：{'、'.join(self.room_users) or '未知'}",
         ]
         if cur:

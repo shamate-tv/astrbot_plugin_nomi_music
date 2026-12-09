@@ -117,7 +117,8 @@ data/plugin_data/astrbot_plugin_nomi_music/cookie.txt
 |---|---|---|
 | `api_base` | 网易云 API 服务地址 | `http://127.0.0.1:3100` |
 | `cookie_file` | cookie 文件路径（留空 = 插件数据目录下的 cookie.txt） | 空 |
-| `poll_interval` | 轮询间隔（秒），越小越实时、请求越多 | `10` |
+| `poll_interval` | 不在房间时轮询邀请的间隔（秒） | `10` |
+| `active_poll_interval` | 在房间里时的轮询间隔（秒），切歌后刷得更勤 | `5` |
 | `auto_accept` | 收到邀请自动接受 | `true` |
 | `notify_on_song_change` | 换歌时主动发消息 | `true` |
 | `notify_umo` | 换歌提醒发到哪个会话（留空 = 最近一次跟 bot 说话的会话） | 空 |

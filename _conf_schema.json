@@ -12,9 +12,14 @@
     "hint": "可填绝对路径，或相对 AstrBot 运行目录的路径；留空时用 data/plugin_data/astrbot_plugin_nomi_music/cookie.txt"
   },
   "poll_interval": {
-    "description": "轮询一起听房间的间隔（秒）。越小越实时，但请求也越多；不建议低于 10 秒",
+    "description": "不在房间时轮询邀请的间隔（秒）",
     "type": "int",
     "default": 10
+  },
+  "active_poll_interval": {
+    "description": "在房间里时的轮询间隔（秒）。切歌后状态变化快，建议 5 秒",
+    "type": "int",
+    "default": 5
   },
   "auto_accept": {
     "description": "收到「一起听」邀请时自动接受",
