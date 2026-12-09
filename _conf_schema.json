@@ -45,5 +45,10 @@
     "description": "心跳间隔（秒），不建议低于 15 秒；太频繁容易触发风控",
     "type": "int",
     "default": 30
+  },
+  "accept_cooldown": {
+    "description": "收到 491 后退避多少秒再自动重试。0 = 不退避（内部测试用）",
+    "type": "int",
+    "default": 0
   }
 }

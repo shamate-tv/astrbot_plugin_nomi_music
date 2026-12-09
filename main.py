@@ -50,15 +50,15 @@ INVITE_MAX_TRIES = 2
 # 两次拉私信的最小间隔（秒），避免 10 秒一刷触发风控
 INVITE_POLL_GAP = 20
 
-# 收到 491 后安静多久再自动重试（秒）。实测不是账号级封禁，
-# 手动邀请照常能用，所以只做短暂退避，别升级成"封号"处理。
-ACCEPT_COOLDOWN = 300
+# 收到 491 后安静多久再自动重试（秒）。默认 0 = 不退避。
+# 用户明确要求：内部测试不需要把 491 当限流处理，收到就记日志、立刻可重试。
+ACCEPT_COOLDOWN_DEFAULT = 0
 
 # 注册给 AstrBot 面板用的插件名（目录名）
 PLUGIN_NAME = "astrbot_plugin_nomi_music"
 
 # 构建标记：写进启动日志和点歌回复，用来确认"重载后到底跑的是哪份代码"
-BUILD = "b-00:05-raw"
+BUILD = "b-00:10-nolimit"
 
 TAG = "[nomi_music]"
 
@@ -92,6 +92,8 @@ class NomiMusic(Star):
         self.notify_umo = str(cfg.get("notify_umo") or "")
         self.heartbeat = bool(cfg.get("heartbeat", True))
         self.heartbeat_interval = max(15, int(cfg.get("heartbeat_interval") or 30))
+        # 491 退避秒数，默认 0（内部测试不限流）
+        self.accept_cooldown = max(0, int(cfg.get("accept_cooldown") or ACCEPT_COOLDOWN_DEFAULT))
 
         # ---- 运行时状态 ----
         self.session = None  # aiohttp 会话
@@ -720,17 +722,18 @@ class NomiMusic(Star):
             logger.info(f"[nomi_music] 已接受 {iname}({iid}) 的邀请，房间 {rid}")
             return f"已进入 {iname} 的一起听房间"
         if code == 491:
-            # 实测不是账号级封禁（手动邀请照常可用），只做短暂退避：
-            # 自动轮询 5 分钟内不再尝试，手动 /一起听 不受影响。
-            self._accept_cooldown_until = time.time() + ACCEPT_COOLDOWN
-            logger.warning(
-                "[nomi_music] 接受邀请返回 491，自动重试暂停 %d 分钟"
-                % (ACCEPT_COOLDOWN // 60)
-            )
-            return (
-                "这次接受邀请被拒了（491）。可以自己手动点一下进房间，"
-                f"或者我 {ACCEPT_COOLDOWN // 60} 分钟后再自动试。"
-            )
+            # 内部测试：默认不把 491 当限流，只记日志、立刻可重试。
+            if self.accept_cooldown > 0:
+                self._accept_cooldown_until = time.time() + self.accept_cooldown
+                logger.warning(
+                    "[nomi_music] accept 返回 491，按配置退避 %d 秒" % self.accept_cooldown
+                )
+                return (
+                    "这次接受邀请被拒了（491）。可以自己手动点一下进房间，"
+                    f"或者我 {self.accept_cooldown} 秒后再试。"
+                )
+            logger.warning("[nomi_music] accept 返回 491（未退避，可立刻重试）")
+            return "这次接受邀请被拒了（491）。再发一次 /一起听 就能立刻重试。"
         logger.warning(f"[nomi_music] 接受邀请失败: {r or self._last_error}")
         return ""
 
