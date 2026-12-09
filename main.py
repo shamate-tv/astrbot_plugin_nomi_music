@@ -389,8 +389,9 @@ class NomiMusic(Star):
     async def _tick(self):
         """一轮检查：不在房间就尝试收邀请，在房间里就刷新歌曲。"""
         st = await self._api("listentogether/status")
-        if not st:
-            # 接口异常时保持现状，不要把"请求失败"误判成"已经离开房间"
+        # 只有明确 code=200 才算"问到了房间状态"；488/限流/网络错误一律保持现状。
+        # 以前只挡了空返回，{"code":488} 这种会被当成"已离房"，把状态清掉。
+        if not st or st.get("code") != 200:
             return
         data = st.get("data") or {}
 
@@ -456,7 +457,8 @@ class NomiMusic(Star):
     async def _refresh_playlist(self):
         """拉取房间歌单与播放状态，发现换歌则触发一次处理。"""
         pl = await self._api("listentogether/sync/playlist/get", roomId=self.room_id)
-        if not pl:
+        if not pl or pl.get("code") != 200:
+            # 只认 code=200：488/限流别当成"房间没播放记录"
             return
         data = pl.get("data") or {}
         if not data:
