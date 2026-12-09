@@ -58,7 +58,7 @@ ACCEPT_COOLDOWN_DEFAULT = 0
 PLUGIN_NAME = "astrbot_plugin_nomi_music"
 
 # 构建标记：写进启动日志和点歌回复，用来确认"重载后到底跑的是哪份代码"
-BUILD = "b-00:03-why"
+BUILD = "b-00:06-codes"
 
 TAG = "[nomi_music]"
 
@@ -248,6 +248,13 @@ class NomiMusic(Star):
                     data = await resp.json(content_type=None)
             if not isinstance(data, dict):
                 raise ValueError(f"返回不是 JSON 对象：{str(data)[:80]}")
+            # 非 200 一律打错误码，方便直接从 AstrBot 日志定位
+            code = data.get("code")
+            if code is not None and code != 200:
+                logger.warning(
+                    f"{TAG} 接口 {path} 返回 code={code} "
+                    f"msg={data.get('message') or data.get('msg') or ''}"
+                )
             self._last_ok_at = time.time()
             self._last_error = ""
             return data
@@ -705,23 +712,37 @@ class NomiMusic(Star):
         if info.get("joinable") is False:
             self._invite_seen[key] = {"at": time.time(), "tries": INVITE_MAX_TRIES}
             status = info.get("status") or "EXPIRED"
+            chk_code = (chk or {}).get("code")
             if status == "FULL":
                 # FULL = 房间里已经满员（通常就是自己已经在里面），不是邀请失效
-                logger.info(f"[nomi_music] 房间已满（{status}），可能已经在房间里了")
+                logger.info(
+                    f"{TAG} 房间已满 code={chk_code} status={status}，可能已经在房间里了"
+                )
                 return "房间已经满了（可能我已经在里面了），直接用 /听歌状态 看看。"
-            logger.info(f"[nomi_music] 邀请已失效（{status}），跳过 {rid}")
-            return "这条一起听邀请已经失效了，让对方重新邀请一次吧。"
+            logger.info(
+                f"{TAG} 邀请不可加入 code={chk_code} status={status} room={rid}"
+            )
+            return (
+                f"这条一起听邀请已经失效了（status={status}），让对方重新邀请一次吧。"
+            )
 
         self.room_id = rid
         # accept 用 api-enhanced 封装（实测它能真正进房；原始协议的 accept 会回 200 但不进房间）
         r = await self._post("listentogether/accept", roomId=rid, inviterId=iid)
         code = (r or {}).get("code")
+        logger.info(
+            f"{TAG} accept（封装）room={rid} → code={code} msg={(r or {}).get('message') or ''}"
+        )
         if code != 200:
             r2 = await self.room_ops.accept(rid, iid)
-            if (r2 or {}).get("code") == 200:
+            code2 = (r2 or {}).get("code")
+            logger.info(f"{TAG} accept（原始协议）→ code={code2}")
+            if code2 == 200:
                 r, code = r2, 200
             else:
-                logger.info(f"{TAG} 封装 accept 失败，原始协议也失败：{self._err(r2)}")
+                logger.warning(
+                    f"{TAG} accept 两条路都失败：封装 code={code} / 原始 code={code2}"
+                )
         if code == 200:
             self.in_room = True
             self._notified_song = None
