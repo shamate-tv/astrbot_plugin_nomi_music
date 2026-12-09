@@ -445,17 +445,21 @@ class NomiMusic(Star):
         self._progress_moving = False
         self._prev_progress = -1
 
-    async def _snapshot(self, max_age: float = 1.5) -> bool:
+    async def _snapshot(self, max_age: float = 1.0) -> bool:
         """回答用户前把房间状态刷到足够新。
 
-        工具的返回值原来用的是轮询缓存，最多可能旧 5～10 秒，
-        用户会看到"歌已经换了但 bot 还在说上一首"。这里按需补一次。
+        工具的返回值原来用的是轮询缓存，用户会看到"歌已经换了但 bot 还在说上一首"。
+        这里按需补一次；失败（code 非 200）就隔 0.5 秒再试一次，别把旧值直接答出去。
         """
         if not (self.in_room and self.room_id):
             return False
         if time.time() - self._snap_at < max_age:
             return True
+        before = self._snap_at
         await self._refresh_playlist()
+        if self._snap_at == before:
+            await asyncio.sleep(0.5)
+            await self._refresh_playlist()
         return True
 
     async def _refresh_playlist(self):
@@ -661,6 +665,10 @@ class NomiMusic(Star):
         if info.get("joinable") is False:
             self._invite_seen[key] = {"at": time.time(), "tries": INVITE_MAX_TRIES}
             status = info.get("status") or "EXPIRED"
+            if status == "FULL":
+                # FULL = 房间里已经满员（通常就是自己已经在里面），不是邀请失效
+                logger.info(f"[nomi_music] 房间已满（{status}），可能已经在房间里了")
+                return "房间已经满了（可能我已经在里面了），直接用 /听歌状态 看看。"
             logger.info(f"[nomi_music] 邀请已失效（{status}），跳过 {rid}")
             return "这条一起听邀请已经失效了，让对方重新邀请一次吧。"
 
