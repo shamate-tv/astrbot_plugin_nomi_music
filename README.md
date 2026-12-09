@@ -203,8 +203,11 @@ data/plugin_data/astrbot_plugin_nomi_music/cookie.txt
 
 ---
 
-## 灵感来源与致谢
+## 更新日志
 
+见 [CHANGELOG.md](CHANGELOG.md)。
+
+## 灵感来源与致谢
 - 一起听接口的调用链路参考了 [zbqbbm/netease-listen-together-mcp](https://github.com/zbqbbm/netease-listen-together-mcp) 的 VPS-HTTP 方案，感谢原作者。
 - API 服务使用 [neteasecloudmusicapienhanced/api-enhanced](https://github.com/neteasecloudmusicapienhanced/api-enhanced)。
 - 插件基于 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 开发。
