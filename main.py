@@ -67,7 +67,7 @@ TAG = "[nomi_music]"
     "astrbot_plugin_nomi_music",
     "shamate-tv",
     "诺米一起听",
-    "1.1.2-alpha",
+    "2.0.0-alpha",
     "https://github.com/shamate-tv/astrbot_plugin_nomi_music",
 )
 class NomiMusic(Star):

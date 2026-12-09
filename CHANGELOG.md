@@ -1,5 +1,23 @@
 # 更新日志
 
+## 2.0.0-alpha - 2026-12-09（重写，内测未发布）
+
+**写路径按 [netease-listen-together-mcp](https://github.com/zbqbbm/netease-listen-together-mcp) 的原始协议重写**，不再受 api-enhanced 封装字段限制：
+
+### 变更
+
+- 新增 `lt_proto.py`：一起听原始协议客户端。接口需 eapi 加密，裸表单会被拒，所以经本地 api-enhanced 的 `/lt/raw` 白名单转发路由发送。
+- 新增 `lt_room.py`：写操作独立成 `RoomOps`（读状态 → ADD → GOTO → 回读校验），每步都写 AstrBot 日志。
+- ADD 改用文档语义：`commandInfo` + 完整 `version` 数组（`userId` 为数字）+ `playMode`/锚点 + `randomList` 只放目标歌。
+- 接受邀请也走原始协议，失败回退到 api-enhanced 封装。
+- `main.py` 的 `_play_song` 只剩委托，写逻辑不再和轮询/命令混在一起。
+- 加入 `BUILD` 构建标记（启动日志 + 失败回复），用于确认重载是否真的加载了新代码。
+
+### 已知
+
+- 「已在歌单里」的歌，GOTO 不被服务端处理（`clientSeq` 不推进），目前只对不在歌单的歌生效。
+- 歌单疑似有容量上限，到顶后 ADD 会被静默丢弃。
+
 ## 1.1.2-alpha - 2026-12-09（内测，未发布）
 
 ### 改进
