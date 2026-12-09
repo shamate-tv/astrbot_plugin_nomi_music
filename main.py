@@ -53,7 +53,7 @@ PLUGIN_NAME = "astrbot_plugin_nomi_music"
     "astrbot_plugin_nomi_music",
     "shamate-tv",
     "诺米一起听",
-    "1.1.1",
+    "1.1.2",
     "https://github.com/shamate-tv/astrbot_plugin_nomi_music",
 )
 class NomiMusic(Star):
@@ -95,6 +95,9 @@ class NomiMusic(Star):
         self.lyric_lines = []  # [(毫秒时间戳, 歌词)]
         self.progress_ms = 0  # 进度快照
         self.progress_at = 0.0  # 快照时间（用于推算实时进度）
+        self._prev_progress = -1  # 上一份快照的进度，用来判断"服务端进度有没有在动"
+        self._progress_moving = False
+        self._snap_at = 0.0  # 最近一次成功读到房间状态的时间
         self.play_status = ""
         self.client_seq = 0  # 房间播放命令序号
         self.playlist = []  # 房间歌单里的歌曲 ID
@@ -261,10 +264,19 @@ class NomiMusic(Star):
         return uid
 
     def _eff_progress_ms(self) -> int:
-        """把进度快照按已经过的时间往前推（仅在播放中才有意义）。"""
+        """把进度快照按已经过的时间往前推。
+
+        PLAY 时当然要推；STAY 时如果服务端进度确实在动（手机其实已经在放了），
+        也继续推，否则歌词会一直卡在第一句。
+        """
         p = self.progress_ms
-        if self.play_status == "PLAY" and self.progress_at:
+        playing = self.play_status == "PLAY" or (
+            self.play_status == "STAY" and self._progress_moving
+        )
+        if playing and self.progress_at:
             p += int((time.time() - self.progress_at) * 1000)
+        if self.song and self.song.get("duration"):
+            p = min(p, self.song["duration"] * 1000)
         return p
 
     def _cur_line(self):
@@ -404,10 +416,12 @@ class NomiMusic(Star):
             for u in (room.get("roomUsers") or [])
         ]
         await self._refresh_playlist()
-        if self.play_status not in ("PLAY", "PAUSE"):
-            # 刚切歌时服务端会先下发 STAY（手机还没真正开始播），
-            # 隔一下再读一次，别等下一轮 5~10 秒才更新。
-            await asyncio.sleep(1.2)
+        # 刚切歌时服务端会先下发 STAY（手机还没真正开始播）：
+        # 连着补读几次，抓到 PLAY 为止，别让「卡一下」持续到下一轮轮询。
+        for _ in range(3):
+            if self.play_status in ("PLAY", "PAUSE"):
+                break
+            await asyncio.sleep(1.0)
             await self._refresh_playlist()
         await self._heartbeat()
 
@@ -422,6 +436,22 @@ class NomiMusic(Star):
         self._playlist_key = ()
         self.client_seq = 0
         self._hb_at = 0.0
+        self._snap_at = 0.0
+        self._progress_moving = False
+        self._prev_progress = -1
+
+    async def _snapshot(self, max_age: float = 1.5) -> bool:
+        """回答用户前把房间状态刷到足够新。
+
+        工具的返回值原来用的是轮询缓存，最多可能旧 5～10 秒，
+        用户会看到"歌已经换了但 bot 还在说上一首"。这里按需补一次。
+        """
+        if not (self.in_room and self.room_id):
+            return False
+        if time.time() - self._snap_at < max_age:
+            return True
+        await self._refresh_playlist()
+        return True
 
     async def _refresh_playlist(self):
         """拉取房间歌单与播放状态，发现换歌则触发一次处理。"""
@@ -434,10 +464,19 @@ class NomiMusic(Star):
         cmd = data.get("playCommand") or {}
 
         sid = str(cmd.get("targetSongId") or "")
-        self.progress_ms = int(cmd.get("progress") or 0)
+        new_progress = int(cmd.get("progress") or 0)
+        new_status = str(cmd.get("playStatus") or "")
+        # 换歌那一刻进度会归零，不参与"进度在不在动"的判断
+        if sid == self.song_id:
+            self._progress_moving = new_progress > self.progress_ms
+        else:
+            self._progress_moving = False
+        self._prev_progress = self.progress_ms
+        self.progress_ms = new_progress
         self.progress_at = time.time()
-        self.play_status = str(cmd.get("playStatus") or "")
+        self.play_status = new_status
         self.client_seq = int(cmd.get("clientSeq") or 0)
+        self._snap_at = time.time()
 
         disp = self._playlist_ids(data)
         key = tuple(disp)
@@ -785,6 +824,7 @@ class NomiMusic(Star):
         当对方提到正在听歌、问你在听什么、想让你聊聊这首歌，或你想关心一下他听什么时，调用这个工具。
         返回值会区分「账号登录状态」和「房间连接状态」：没进房间不代表没登录。"""
         self.last_umo = event.unified_msg_origin
+        await self._snapshot()
         if not self.in_room:
             acc = await self._account_hint()
             return (
@@ -814,6 +854,7 @@ class NomiMusic(Star):
     async def music_room(self, event: AstrMessageEvent):
         """查看一起听房间的整体情况：房间成员、歌单有多少首、接下来几首是什么。"""
         self.last_umo = event.unified_msg_origin
+        await self._snapshot()
         if not self.in_room:
             return "当前不在任何一起听房间（未连接不代表账号没登录；要看登录态用 /音乐状态）。"
 
@@ -883,6 +924,7 @@ class NomiMusic(Star):
     async def cmd_status(self, event: AstrMessageEvent):
         """查看当前一起听状态。"""
         self.last_umo = event.unified_msg_origin
+        await self._snapshot()
         if not self.in_room:
             yield event.plain_result("现在没在听歌诶，要不要拉我一起听？")
             return
