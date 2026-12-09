@@ -28,6 +28,7 @@ from pathlib import Path
 import aiohttp
 
 from astrbot.api import logger
+from astrbot.api import web as web_api
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.message_components import Plain
 from astrbot.api.star import Context, Star, StarTools, register
@@ -44,12 +45,15 @@ INVITE_MAX_TRIES = 2
 # 两次拉私信的最小间隔（秒），避免 10 秒一刷触发风控
 INVITE_POLL_GAP = 20
 
+# 注册给 AstrBot 面板用的插件名（目录名）
+PLUGIN_NAME = "astrbot_plugin_nomi_music"
+
 
 @register(
     "astrbot_plugin_nomi_music",
     "shamate-tv",
     "诺米一起听",
-    "1.1.1",
+    "1.2.0",
     "https://github.com/shamate-tv/astrbot_plugin_nomi_music",
 )
 class NomiMusic(Star):
@@ -157,8 +161,9 @@ class NomiMusic(Star):
     # 生命周期
     # ------------------------------------------------------------------
     async def initialize(self):
-        """插件启用时调用：建会话、起轮询。"""
+        """插件启用时调用：建会话、起轮询、注册面板接口。"""
         self.session = aiohttp.ClientSession()
+        self._register_web_apis()
         self._task = asyncio.create_task(self._loop())
         logger.info(
             f"[nomi_music] 一起听插件已启动（api={self.api_base}，cookie={self.cookie_file}）"
@@ -929,3 +934,174 @@ class NomiMusic(Star):
             f"心跳 {'开' if self.heartbeat else '关'}（{self.heartbeat_interval}s）"
         )
         return "\n".join(lines)
+
+    # ------------------------------------------------------------------
+    # 面板（WebUI 插件页）
+    # ------------------------------------------------------------------
+    def _register_web_apis(self):
+        """把面板要用的接口挂到 /api/v1/plugins/extensions/<插件>/... 上。
+
+        这些接口只有登录 WebUI 的人能调，二维码不会出现在 QQ 群里。
+        """
+        reg = getattr(self.context, "register_web_api", None)
+        if not reg:
+            logger.warning(
+                "[nomi_music] 当前 AstrBot 不支持插件 Web API，扫码页不可用"
+            )
+            return
+        routes = [
+            (f"/{PLUGIN_NAME}/status", self.web_status, ["GET"], "一起听：当前状态"),
+            (f"/{PLUGIN_NAME}/login/qr/start", self.web_qr_start, ["GET"], "扫码登录：取二维码"),
+            (f"/{PLUGIN_NAME}/login/qr/check", self.web_qr_check, ["GET"], "扫码登录：轮询状态"),
+            (f"/{PLUGIN_NAME}/login/qr/save", self.web_qr_save, ["POST"], "扫码登录：保存 cookie"),
+        ]
+        for route, handler, methods, desc in routes:
+            try:
+                reg(route, handler, methods, desc)
+            except Exception as e:
+                logger.warning(f"[nomi_music] 注册接口 {route} 失败: {e}")
+        logger.info(f"[nomi_music] 面板接口已注册（{len(routes)} 个）")
+
+    async def web_status(self):
+        """面板用的结构化状态。"""
+        p = self.cookie_file
+        exists = os.path.exists(p)
+        ck_ok = exists and "MUSIC_U=" in self._cookie()
+        out = {
+            "api_base": self.api_base,
+            "cookie_file": p,
+            "cookie_exists": exists,
+            "cookie_updated": (
+                time.strftime("%Y-%m-%d %H:%M", time.localtime(os.stat(p).st_mtime))
+                if exists
+                else ""
+            ),
+            "has_music_u": ck_ok,
+            "nickname": "",
+            "uid": "",
+            "account_error": "",
+            "in_room": self.in_room,
+            "room_id": self.room_id or "",
+            "song": (self.song or {}).get("name", "") if self.in_room else "",
+            "artists": (self.song or {}).get("artists", "") if self.in_room else "",
+            "poll_interval": self.poll_interval,
+            "heartbeat": self.heartbeat,
+            "heartbeat_interval": self.heartbeat_interval,
+        }
+        if ck_ok:
+            self._my_uid = ""
+            d = await self._api("user/account")
+            acct = (d or {}).get("account") or {}
+            prof = (d or {}).get("profile") or {}
+            if acct.get("id"):
+                out["nickname"] = prof.get("nickname") or "?"
+                out["uid"] = str(acct.get("id"))
+            else:
+                out["account_error"] = self._account_error(d)
+        return {"status": "ok", "data": out}
+
+    async def web_qr_start(self):
+        """取一张新二维码（unikey + base64 图）。"""
+        try:
+            k = await self._api("login/qr/key", timestamp=int(time.time() * 1000))
+            unikey = ((k or {}).get("data") or {}).get("unikey") or ""
+            if not unikey:
+                return {"status": "error", "message": f"取二维码失败：{self._err(k)}"}
+            q = await self._api(
+                "login/qr/create",
+                key=unikey,
+                qrimg="true",
+                platform="web",
+                ua="pc",
+            )
+            data = (q or {}).get("data") or {}
+            if not data.get("qrimg"):
+                return {"status": "error", "message": f"生成二维码失败：{self._err(q)}"}
+            return {
+                "status": "ok",
+                "data": {
+                    "key": unikey,
+                    "qrurl": data.get("qrurl") or "",
+                    "qrimg": data.get("qrimg") or "",
+                },
+            }
+        except Exception as e:
+            logger.warning(f"[nomi_music] 面板取二维码出错: {e!r}")
+            return {"status": "error", "message": f"取二维码出错：{e!r}"}
+
+    async def web_qr_check(self):
+        """轮询扫码状态；803 时把 cookie 一起返回给页面。"""
+        try:
+            key = str(web_api.request.query.get("key") or "").strip()
+            if not key:
+                return {"status": "error", "message": "缺少 key"}
+            c = await self._api("login/qr/check", key=key)
+            code = (c or {}).get("code")
+            data = {"code": code, "message": (c or {}).get("message") or ""}
+            if code == 803:
+                ck = (c or {}).get("cookie") or ""
+                if not ck:
+                    return {
+                        "status": "error",
+                        "message": "登录成功了但响应里没有 cookie，把这次结果记下来排查",
+                    }
+                data["cookie"] = ck
+            return {"status": "ok", "data": data}
+        except Exception as e:
+            logger.warning(f"[nomi_music] 面板轮询扫码出错: {e!r}")
+            return {"status": "error", "message": f"轮询出错：{e!r}"}
+
+    async def web_qr_save(self):
+        """把扫码拿到的 cookie 写进文件并验证账号。"""
+        try:
+            body = await web_api.request.json()
+        except Exception:
+            body = {}
+        ck = ""
+        if isinstance(body, dict):
+            ck = str(body.get("cookie") or "").strip()
+        if not ck:
+            return {"status": "error", "message": "没收到 cookie"}
+        r = await self._save_cookie(ck)
+        if r.get("ok"):
+            return {"status": "ok", "data": r}
+        return {"status": "error", "message": r.get("message") or "保存失败"}
+
+    def _account_error(self, d) -> str:
+        """账号接口的错误压成人话：code=200 却没账号 = cookie 无效。"""
+        why = self._err(d)
+        if str(why).startswith("code=200"):
+            return "接口没返回账号信息（cookie 无效或已被风控）"
+        return why
+
+    async def _save_cookie(self, ck: str) -> dict:
+        """写 cookie 文件 → 清缓存 → 用 /user/account 验证。"""
+        if "MUSIC_U=" not in ck:
+            return {"ok": False, "message": "cookie 里没有 MUSIC_U，拒绝保存"}
+        try:
+            Path(self.cookie_file).parent.mkdir(parents=True, exist_ok=True)
+            with open(self.cookie_file, "w", encoding="utf-8") as f:
+                f.write(ck)
+        except Exception as e:
+            return {"ok": False, "message": f"写文件失败：{e!r}"}
+
+        self._cookie_cache = ("", 0.0)
+        self._my_uid = ""
+        d = await self._api("user/account")
+        acct = (d or {}).get("account") or {}
+        prof = (d or {}).get("profile") or {}
+        if not acct.get("id"):
+            return {
+                "ok": False,
+                "message": f"cookie 已保存，但验证失败：{self._account_error(d)}",
+                "file": self.cookie_file,
+            }
+        logger.info(
+            f"[nomi_music] 扫码登录成功：{prof.get('nickname')}（uid {acct.get('id')}）"
+        )
+        return {
+            "ok": True,
+            "nickname": prof.get("nickname") or "?",
+            "uid": str(acct.get("id")),
+            "file": self.cookie_file,
+        }

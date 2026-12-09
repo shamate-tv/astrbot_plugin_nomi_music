@@ -18,6 +18,7 @@
 | 🤖 交给大模型 | 提供 `music_now` / `music_room` / `music_play` 三个 LLM 工具 |
 | 🔔 换歌提醒 | 切歌时主动发一条消息（可关闭） |
 | 🩺 自检 | `/音乐状态` 一眼看出是接口挂了、cookie 失效、还是没进房间 |
+| 🔑 面板扫码 | WebUI 插件页里直接扫码登录网易云账号（v1.2.0） |
 
 效果上，你可以直接问 bot：**「我现在在听什么？」**，它会用真实数据回答，而不是编造。
 
@@ -53,7 +54,16 @@ docker run -d --name netease-api --restart always \
 
 ### ② 获取账号 cookie
 
-**推荐：扫码登录**（不需要手抄 cookie）
+**方式 A：WebUI 面板扫码（推荐，v1.2.0+）**
+
+装好插件后打开 **WebUI → 插件 → 一起听 → 面板（扫码登录）**，点「扫码登录 / 更换账号」，
+用手机网易云 App 扫页面上的二维码确认即可。登录成功后 cookie 会自动写进
+`data/plugin_data/.../cookie.txt`，不用手抄、也不用去调 API。
+
+> 二维码只出现在 WebUI 面板里（要登录 WebUI 才能打开），不会发到 QQ 群。
+> 扫的是哪个号，bot 就变成哪个号 —— **用小号**。
+
+**方式 B：命令行扫码 / 手动复制**
 
 ```bash
 # 1. 取 unikey
@@ -64,6 +74,8 @@ curl "http://127.0.0.1:3100/login/qr/create?key=<unikey>&qrimg=true"
 # 3. 轮询结果，code=803 时返回登录成功（其中 cookie 字段就是你要的）
 curl "http://127.0.0.1:3100/login/qr/check?key=<unikey>"
 ```
+
+> API 服务自带一个现成的扫码页：`http://<你的地址>:3100/qrlogin.html`，也能直接用。
 
 **备用：手动复制**
 
@@ -126,6 +138,11 @@ data/plugin_data/astrbot_plugin_nomi_music/cookie.txt
 /下一首        顺播歌单里的下一首
 /一起听离开    退出房间
 ```
+
+### 面板（WebUI 插件页）
+
+**WebUI → 插件 → 一起听 → 面板**：看当前登录的网易云账号、房间状态，扫码换号。
+接口挂在 `/api/v1/plugins/extensions/astrbot_plugin_nomi_music/` 下，只有登录 WebUI 才能访问。
 
 ### 自然语言
 

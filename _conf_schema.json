@@ -6,7 +6,7 @@
     "hint": "例如 http://127.0.0.1:3100 或 http://192.168.1.10:3100"
   },
   "cookie_file": {
-    "description": "网易云账号 cookie 文件路径（留空 = 插件数据目录下的 cookie.txt）",
+    "description": "网易云账号 cookie 文件路径（留空 = 插件数据目录下的 cookie.txt；面板扫码登录会自动写这里）",
     "type": "string",
     "default": "",
     "hint": "可填绝对路径，或相对 AstrBot 运行目录的路径；留空时用 data/plugin_data/astrbot_plugin_nomi_music/cookie.txt"
