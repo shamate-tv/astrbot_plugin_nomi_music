@@ -727,12 +727,29 @@ class NomiMusic(Star):
         if (r or {}).get("code") != 200:
             return f"切歌失败：{self._err(r)}"
 
+        # 命令发了 ≠ 歌切了：一起听的切歌要靠房间里"真在播"的那个客户端执行。
+        # 手机 App 退到后台/锁屏时，服务端照样回 200，但什么都不会发生。
+        await asyncio.sleep(1.6)
+        chk = await self._api("listentogether/sync/playlist/get", roomId=self.room_id)
+        now_sid = str(
+            (((chk or {}).get("data") or {}).get("playCommand") or {}).get(
+                "targetSongId"
+            )
+            or ""
+        )
+        if now_sid and now_sid != sid:
+            return (
+                f"切歌命令发出去了，但手机端没执行（房间还停在《{self._song_label(now_sid)}》）。"
+                "多半是网易云 App 在后台/锁屏，把 App 切到前台再点一次。"
+            )
+
         await self._ensure_names([sid])
         self.song_id = sid
         self.play_status = "PLAY"
         self.progress_ms = 0
         self.progress_at = time.time()
         self.client_seq = seq + 1
+        self._snap_at = time.time()
         self._playlist_key = ()  # 下一轮强制重读歌单
         return f"已切到《{self._song_label(sid)}》"
 
