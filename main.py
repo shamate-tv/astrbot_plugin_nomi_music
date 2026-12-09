@@ -721,6 +721,14 @@ class NomiMusic(Star):
         if not data:
             return f"读不到房间歌单，操作取消（{self._err(st)}）。"
 
+        # 手机端暂停/休眠时，切歌命令会被服务端"假接受"（回 200 但不执行）。
+        # 先确认它真的在播，否则直接告诉用户去按播放，别浪费一次写入。
+        if not await self._phone_is_playing():
+            return (
+                "手机端现在是暂停/没在播（进度不走），这种状态下切歌命令会被网易云吞掉。"
+                "先在手机上让它继续播，再点一次。"
+            )
+
         cmd = data.get("playCommand") or {}
         former = str(cmd.get("targetSongId") or "")
         seq = int(cmd.get("clientSeq") or 0)
@@ -793,6 +801,18 @@ class NomiMusic(Star):
             f"房间记录已经是《{self._song_label(sid)}》，但进度一直不动 —— "
             "手机端没真正开始播（房间同步看起来是断的，退出重进一起听再试）。"
         )
+
+    async def _phone_is_playing(self) -> bool:
+        """判断房间里那台手机是不是真的在播（进度在走）。
+
+        实测：手机暂停/锁屏时，GOTO 一律被服务端假接受、不执行。
+        """
+        first = await self._read_play_state()
+        await asyncio.sleep(1.2)
+        second = await self._read_play_state()
+        if second.get("sid") != first.get("sid"):
+            return True  # 正在换歌，也算活着
+        return second.get("progress", 0) > first.get("progress", 0)
 
     async def _wait_until(self, sid: str, seconds: float = 6.0) -> dict:
         """轮询到目标歌真的开始播（进度在动），或者超时。
