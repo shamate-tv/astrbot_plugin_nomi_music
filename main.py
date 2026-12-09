@@ -53,7 +53,7 @@ ACCEPT_COOLDOWN = 300
 PLUGIN_NAME = "astrbot_plugin_nomi_music"
 
 # 构建标记：写进启动日志和点歌回复，用来确认"重载后到底跑的是哪份代码"
-BUILD = "b-23:36"
+BUILD = "b-23:41"
 
 
 @register(
@@ -777,16 +777,22 @@ class NomiMusic(Star):
         # 命令发了 ≠ 歌切了：一起听的切歌要靠房间里"真在播"的那个客户端执行。
         # 实测：手机端有时要过好几秒才跟上，所以这里轮询最多 6 秒，别刚发完就下结论。
         state = await self._wait_until(sid, seconds=20.0)
-        if state.get("sid") == sid and state.get("moved"):
+        if state.get("sid") == sid:
+            # 目标歌已经在房间记录里 = 切成功了。进度是否在走只影响文案，不影响结论。
             await self._ensure_names([sid])
             self.song_id = sid
             self.play_status = "PLAY"
             self.progress_ms = state.get("progress", 0)
             self.progress_at = time.time()
-            self.client_seq = seq + 1
+            self.client_seq = state.get("seq", seq + 1)
             self._snap_at = time.time()
             self._playlist_key = ()  # 下一轮强制重读歌单
-            return f"已切到《{self._song_label(sid)}》"
+            if state.get("moved"):
+                return f"已切到《{self._song_label(sid)}》"
+            return (
+                f"已切到《{self._song_label(sid)}》，"
+                "但手机端进度还没开始走（可能那边暂停着，点一下播放就好）。"
+            )
 
         now_sid = state.get("sid") or ""
         if now_sid and now_sid != sid:
@@ -828,8 +834,12 @@ class NomiMusic(Star):
         while time.time() < deadline:
             await asyncio.sleep(1.0)
             cur = await self._read_play_state()
-            if cur.get("sid") == sid and cur.get("progress", 0) > first.get("progress", 0):
-                return {**cur, "moved": True}
+            if cur.get("sid") == sid:
+                # 目标歌出现就算切成功；进度是否在走只是附加信息
+                moved = cur.get("progress", 0) > first.get("progress", 0) or (
+                    cur.get("seq", 0) > first.get("seq", 0)
+                )
+                return {**cur, "moved": moved}
             last = cur
         return {**last, "moved": False}
 
