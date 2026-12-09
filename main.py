@@ -747,15 +747,20 @@ class NomiMusic(Star):
                     "通常是要购买/会员或版权限制，换一首试试。"
                 )
         else:
-            rest = [i for i in disp if str(i) != sid]
-            first = await self._push_list(rest)
-            if (first or {}).get("code") != 200:
-                return f"调整歌单失败：{self._err(first)}"
-            await asyncio.sleep(1.2)
-            second = await self._push_list(rest + [sid])
-            if (second or {}).get("code") != 200:
-                return f"把歌放回歌单失败：{self._err(second)}"
-            await asyncio.sleep(1.8)
+            # 已在列表：只把它挪到末尾（一次推送），尽量少扰动房间。
+            # 以前是「先摘掉再放回」，但摘掉那一刻手机端会以为当前歌被删、
+            # 直接跳回列表第一首 —— 用户看到的"切完又跳回第一首"就是这么来的。
+            moved = await self._push_list([i for i in disp if str(i) != sid] + [sid])
+            if (moved or {}).get("code") != 200:
+                return f"调整歌单位置失败：{self._err(moved)}"
+            await asyncio.sleep(2)
+            after = self._playlist_ids((await self._api(
+                "listentogether/sync/playlist/get", roomId=self.room_id
+            ) or {}).get("data") or {})
+            if sid not in after:
+                return (
+                    f"《{self._song_label(sid)}》没能留在一起听歌单里，换一首试试。"
+                )
 
         # 列表动过之后重新读一次 seq/当前歌，别用旧值发 GOTO
         now = await self._read_play_state()
