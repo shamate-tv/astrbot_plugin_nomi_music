@@ -52,6 +52,9 @@ ACCEPT_COOLDOWN = 300
 # 注册给 AstrBot 面板用的插件名（目录名）
 PLUGIN_NAME = "astrbot_plugin_nomi_music"
 
+# 构建标记：写进启动日志和点歌回复，用来确认"重载后到底跑的是哪份代码"
+BUILD = "b-23:29"
+
 
 @register(
     "astrbot_plugin_nomi_music",
