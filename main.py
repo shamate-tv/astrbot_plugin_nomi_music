@@ -179,7 +179,7 @@ class NomiMusic(Star):
         self._register_web_apis()
         self._task = asyncio.create_task(self._loop())
         logger.info(
-            f"[nomi_music] 一起听插件已启动（api={self.api_base}，cookie={self.cookie_file}）"
+            f"[nomi_music] 一起听插件已启动（api={self.api_base}，cookie={self.cookie_file}，{BUILD}）"
         )
 
     async def terminate(self):
@@ -801,7 +801,7 @@ class NomiMusic(Star):
         if now_sid and now_sid != sid:
             return (
                 f"切歌命令服务端收下了，但手机端没执行（房间还停在《{self._song_label(now_sid)}》）。"
-                "最常见的原因是手机端暂停/没真正在放；确认在播还不行，就退出一起听重新邀请。"
+                f"最常见的原因是手机端暂停/没真正在放；确认在播还不行，就退出一起听重新邀请。（{BUILD}）"
             )
         return (
             f"房间记录已经是《{self._song_label(sid)}》，但进度一直不动 —— "
