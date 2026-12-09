@@ -17,9 +17,9 @@
     "default": 10
   },
   "active_poll_interval": {
-    "description": "在房间里时的轮询间隔（秒）。切歌后状态变化快，建议 5 秒",
+    "description": "在房间里时的轮询间隔（秒）。太频繁容易被风控，建议 8～15",
     "type": "int",
-    "default": 5
+    "default": 8
   },
   "auto_accept": {
     "description": "收到「一起听」邀请时自动接受",
@@ -42,8 +42,8 @@
     "default": true
   },
   "heartbeat_interval": {
-    "description": "心跳间隔（秒），不建议低于 10 秒",
+    "description": "心跳间隔（秒），不建议低于 15 秒；太频繁容易触发风控",
     "type": "int",
-    "default": 20
+    "default": 30
   }
 }

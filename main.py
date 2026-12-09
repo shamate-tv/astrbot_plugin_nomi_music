@@ -45,6 +45,9 @@ INVITE_MAX_TRIES = 2
 # 两次拉私信的最小间隔（秒），避免 10 秒一刷触发风控
 INVITE_POLL_GAP = 20
 
+# 被网易云风控（491）后安静多久再试（秒）
+ACCEPT_COOLDOWN = 1800
+
 # 注册给 AstrBot 面板用的插件名（目录名）
 PLUGIN_NAME = "astrbot_plugin_nomi_music"
 
@@ -72,12 +75,12 @@ class NomiMusic(Star):
         self.api_base = str(cfg.get("api_base") or "http://127.0.0.1:3100").rstrip("/")
         self.cookie_file = self._resolve_cookie_path(cfg.get("cookie_file"))
         self.poll_interval = max(5, int(cfg.get("poll_interval") or 10))
-        self.active_poll_interval = max(3, int(cfg.get("active_poll_interval") or 5))
+        self.active_poll_interval = max(5, int(cfg.get("active_poll_interval") or 8))
         self.auto_accept = bool(cfg.get("auto_accept", True))
         self.notify = bool(cfg.get("notify_on_song_change", True))
         self.notify_umo = str(cfg.get("notify_umo") or "")
         self.heartbeat = bool(cfg.get("heartbeat", True))
-        self.heartbeat_interval = max(10, int(cfg.get("heartbeat_interval") or 20))
+        self.heartbeat_interval = max(15, int(cfg.get("heartbeat_interval") or 30))
 
         # ---- 运行时状态 ----
         self.session = None  # aiohttp 会话
@@ -111,6 +114,7 @@ class NomiMusic(Star):
         # 邀请去重与限流
         self._invite_seen = {}  # key -> {"at": ts, "tries": n}
         self._invite_poll_at = 0.0
+        self._accept_cooldown_until = 0.0  # 被 491 风控后暂停接受邀请的截止时间
 
         # 心跳与接口健康
         self._hb_at = 0.0
@@ -634,6 +638,11 @@ class NomiMusic(Star):
         force=True 时跳过节流（手动 /一起听 用），自动轮询走节流。
         """
         now = time.time()
+        if now < self._accept_cooldown_until:
+            left = int((self._accept_cooldown_until - now) / 60) + 1
+            if force:
+                return f"还在网易云风控冷却中，约 {left} 分钟后再试，别反复邀请。"
+            return ""
         if not force and now - self._invite_poll_at < INVITE_POLL_GAP:
             return ""
         self._invite_poll_at = now
@@ -657,11 +666,23 @@ class NomiMusic(Star):
 
         self.room_id = rid
         r = await self._post("listentogether/accept", roomId=rid, inviterId=iid)
-        if (r or {}).get("code") == 200:
+        code = (r or {}).get("code")
+        if code == 200:
             self.in_room = True
             self._notified_song = None
             logger.info(f"[nomi_music] 已接受 {iname}({iid}) 的邀请，房间 {rid}")
             return f"已进入 {iname} 的一起听房间"
+        if code == 491:
+            # 账号被网易云风控：继续重试只会更糟，安静地停一段时间
+            self._accept_cooldown_until = time.time() + ACCEPT_COOLDOWN
+            logger.warning(
+                "[nomi_music] 网易云风控（491），暂停接受邀请 %d 分钟"
+                % (ACCEPT_COOLDOWN // 60)
+            )
+            return (
+                "网易云把这个号风控了（491），短时间内发起不了一起听。"
+                f"我先停 {ACCEPT_COOLDOWN // 60} 分钟不再尝试，期间别再反复邀请。"
+            )
         logger.warning(f"[nomi_music] 接受邀请失败: {r or self._last_error}")
         return ""
 
