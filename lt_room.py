@@ -28,7 +28,7 @@ except ImportError:  # 单独自测
 TAG = "[nomi_music]"
 
 # 列表推送后等它出现的上限（秒）
-LIST_WAIT = 8.0
+LIST_WAIT = 20.0
 # 加歌最多重试几次（服务端会静默丢弃）
 LIST_TRIES = 3
 # GOTO 最多发几次
@@ -135,7 +135,18 @@ class RoomOps:
         logger.info(
             f"{TAG} ADD：目标={sid} 锚点={cur}@{idx} version={json.dumps(full, ensure_ascii=False)}"
         )
-        return await self._raw().list_command(self.p.room_id, command)
+        # 走 api-enhanced 封装（它负责加密与 playlistParam 包装）；
+        # versionJson 是我们给本地模块打的补丁，用来传完整版本数组。
+        return await self.p._post(
+            "listentogether/sync/list/command",
+            roomId=self.p.room_id,
+            commandType="ADD",
+            versionJson=json.dumps(full, ensure_ascii=False),
+            anchorSongId=cur,
+            anchorPosition=idx,
+            randomList=str(sid),
+            displayList=str(sid),
+        )
 
     async def ensure_in_list(self, sid: str, ids: list) -> bool:
         """确保目标歌在列表里；不在就 ADD（带重试 + 回读确认）。"""
@@ -191,7 +202,16 @@ class RoomOps:
                 "targetSongId": str(sid),
                 "clientSeq": seq + 1,
             }
-            r = await self._raw().play_command(self.p.room_id, command)
+            r = await self.p._post(
+                "listentogether/play/command",
+                roomId=self.p.room_id,
+                commandType="GOTO",
+                progress=0,
+                playStatus="PLAY",
+                formerSongId=former,
+                targetSongId=str(sid),
+                clientSeq=seq + 1,
+            )
             code = (r or {}).get("code")
             logger.info(
                 f"{TAG} GOTO 第 {attempt}/{GOTO_TRIES} 次：former={former} seq={seq + 1} "

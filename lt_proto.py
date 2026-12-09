@@ -73,12 +73,15 @@ class RawTogether:
         return d.get("data") or {}
 
     async def list_command(self, room_id: str, command: dict) -> dict:
-        """command 里带 commandType / 完整 version 数组 / displayList 等。"""
+        """上报列表命令。字段名是 `playlistParam`（不是 commandInfo），值是 JSON 字符串。"""
         return await self.call(
-            LIST_CMD, {"roomId": str(room_id), "commandInfo": json.dumps(command, ensure_ascii=False)}
+            LIST_CMD,
+            {"roomId": str(room_id), "playlistParam": json.dumps(command, ensure_ascii=False)},
         )
 
     async def play_command(self, room_id: str, command: dict) -> dict:
+        """上报播放命令，字段名是 `commandInfo`。"""
         return await self.call(
-            PLAY_CMD, {"roomId": str(room_id), "commandInfo": json.dumps(command, ensure_ascii=False)}
+            PLAY_CMD,
+            {"roomId": str(room_id), "commandInfo": json.dumps(command, ensure_ascii=False)},
         )
